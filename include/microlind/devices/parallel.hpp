@@ -16,6 +16,7 @@ public:
     uint8_t read8(uint16_t offset) override;
     uint8_t peek8(uint16_t offset) override;
     void write8(uint16_t offset, uint8_t value) override;
+    [[nodiscard]] bool wants_phase_ticks() const override { return false; }
     void tick(uint32_t cycles) override;
 
     void set_port_a_input(uint8_t value) { input_a_ = value; }
@@ -74,6 +75,9 @@ private:
     uint16_t timer2_counter_{};
     uint16_t timer2_latch_{};
     bool timer1_running_{};
+    // Free-run: after reaching 0 the counter reads FFFF for one cycle before
+    // reloading from the latch, so each period is N+2 (datasheet Figure 2-4).
+    bool timer1_reload_pending_{};
     bool timer2_running_{};
     bool timer1_pb7_level_{true};
     uint64_t pb7_transition_count_{};

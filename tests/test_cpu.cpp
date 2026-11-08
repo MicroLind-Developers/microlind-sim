@@ -322,11 +322,19 @@ TEST(ParallelDeviceTest, Timer1FreeRunTogglesPb7AtEveryTimeout) {
     via.tick(2);
     EXPECT_TRUE(via.pb7_pin_level());
     EXPECT_TRUE(via.timer1_running());
-    EXPECT_EQ(via.timer1_counter(), 1u);
+    EXPECT_EQ(via.timer1_counter(), 0xFFFFu); // One FFFF cycle before reload.
 
+    // Free-run periods are N+2 cycles (W65C22 datasheet, Figure 2-4).
     via.tick(2);
+    EXPECT_TRUE(via.pb7_pin_level());
+    EXPECT_EQ(via.timer1_counter(), 0u);
+    via.tick(1);
     EXPECT_FALSE(via.pb7_pin_level());
     EXPECT_EQ(via.pb7_transition_count(), 3u); // Load, then two timeouts
+
+    via.tick(3);
+    EXPECT_TRUE(via.pb7_pin_level());
+    EXPECT_EQ(via.pb7_transition_count(), 4u);
 }
 
 TEST(ParallelDeviceTest, Pb7TimerOutputStillHonorsDdrb) {
@@ -535,10 +543,58 @@ TEST(CpuExecutionTest, HD6309InvalidOpcodeTrapsThroughFFF0Vector) {
     microlind::Cpu cpu(microlind::CpuMode::HD6309);
     cpu.set_pc(0x0100);
 
+    cpu.regs().s = 0x8000;
+    cpu.regs().cc = 0x00;
+    cpu.regs().u = 0x7777;
+    cpu.regs().a = 0x11;
+    cpu.regs().b = 0x22;
+
     const auto result = cpu.tick(bus);
-    EXPECT_EQ(result.cycles, 1u);
+    // The trap stacks the entire frame like SWI, then vectors through $FFF0
+    // (docs/A_Memo_on_the_secret_features_of_6309.txt, section 4).
+    // Opcode fetch + 12 stack writes + vector + SWI's dead cycles.
+    EXPECT_EQ(result.cycles, 19u);
     EXPECT_EQ(cpu.regs().pc, 0x1234);
     EXPECT_NE(cpu.regs().md & 0x40, 0);
+    EXPECT_EQ(cpu.regs().s, 0x8000 - 12);
+    EXPECT_EQ(cpu.regs().cc & (microlind::CC_E | microlind::CC_I | microlind::CC_F),
+              microlind::CC_E | microlind::CC_I | microlind::CC_F);
+    // Emulation frame, from S up: CC, A, B, DP, X, Y, U, PC.
+    EXPECT_EQ(bus.read8(0x7FF4), microlind::CC_E); // stacked CC has E set
+    EXPECT_EQ(bus.read8(0x7FF5), 0x11);
+    EXPECT_EQ(bus.read8(0x7FF6), 0x22);
+    EXPECT_EQ(bus.read8(0x7FFC), 0x77);
+    EXPECT_EQ(bus.read8(0x7FFE), 0x01); // PC after the opcode: $0101
+    EXPECT_EQ(bus.read8(0x7FFF), 0x01);
+}
+
+TEST(CpuExecutionTest, HD6309NativeTrapStacksWAndRtiReturns) {
+    microlind::Bus bus;
+    microlind::test::map_flat_ram(bus);
+    write_bytes(bus, 0x0100, {0x15, 0x12});  // illegal, NOP
+    write_bytes(bus, 0x4000, {0x3B});        // trap handler: RTI
+    bus.write8(0xFFF0, 0x40);
+    bus.write8(0xFFF1, 0x00);
+
+    microlind::Cpu cpu(microlind::CpuMode::HD6309);
+    cpu.set_pc(0x0100);
+    cpu.regs().md = 0x01;
+    cpu.regs().s = 0x8000;
+    cpu.regs().cc = 0x00;
+    cpu.regs().e = 0x33;
+    cpu.regs().f = 0x44;
+
+    EXPECT_EQ(cpu.tick(bus).cycles, 21u);
+    EXPECT_EQ(cpu.regs().s, 0x8000 - 14);
+    EXPECT_EQ(bus.read8(0x7FF5), 0x33); // W stacked after DP: E, F
+    EXPECT_EQ(bus.read8(0x7FF6), 0x44);
+    cpu.regs().e = 0;
+    cpu.regs().f = 0;
+    cpu.tick(bus); // RTI restores the entire frame (E set)
+    EXPECT_EQ(cpu.regs().pc, 0x0101);
+    EXPECT_EQ(cpu.regs().s, 0x8000);
+    EXPECT_EQ(cpu.regs().e, 0x33);
+    EXPECT_EQ(cpu.regs().f, 0x44);
 }
 
 TEST(CpuExecutionTest, ServicesIrqBeforeNextInstructionWhenUnmasked) {
@@ -603,10 +659,8 @@ TEST(CpuExecutionTest, MaskedIrqDoesNotInterruptInstructionExecution) {
 TEST(CpuExecutionTest, SimulatorIrqRegisterDrivesCpuIrqLine) {
     microlind::Simulator sim(microlind::CpuMode::HD6309, 1'000'000);
     map_memory_around_irq_register(sim.bus());
-    const auto irq_line = sim.cpu().irq_line_state();
-    auto irq = std::make_unique<microlind::devices::InterruptController>([irq_line](bool asserted) {
-        *irq_line = asserted;
-    });
+    auto irq = std::make_unique<microlind::devices::InterruptController>(
+        [driver = microlind::InterruptLineDriver(sim.cpu().irq_line())](bool asserted) { driver.set(asserted); });
     auto* irq_raw = irq.get();
     ASSERT_FALSE(sim.map_device(0xF404, 0xF404, microlind::BusDeviceSelect::InterruptController, std::move(irq)));
 
@@ -625,6 +679,22 @@ TEST(CpuExecutionTest, SimulatorIrqRegisterDrivesCpuIrqLine) {
     EXPECT_TRUE(sim.cpu().irq_line_asserted());
     EXPECT_EQ(sim.cpu().regs().pc, 0x4567);
     EXPECT_EQ(sim.bus().peek8(0xF404), 0x23);
+}
+
+TEST(CpuExecutionTest, ResetMasksIrqAndFirq) {
+    microlind::Bus bus;
+    map_memory_around_irq_register(bus);
+    bus.write8(0x0100, 0x12); // NOP
+
+    microlind::Cpu cpu(microlind::CpuMode::HD6309);
+    cpu.regs().cc = 0x00;
+    cpu.reset();
+    EXPECT_EQ(cpu.regs().cc, microlind::CC_I | microlind::CC_F);
+
+    cpu.set_pc(0x0100);
+    cpu.set_firq_line(true);
+    cpu.tick(bus);
+    EXPECT_EQ(cpu.regs().pc, 0x0101); // NOP executed, FIRQ not taken.
 }
 
 TEST(CpuExecutionTest, ServicesFirqWithShortFrameAndMaskBits) {
@@ -711,6 +781,53 @@ TEST(CpuExecutionTest, NmiIsEdgeLatchedUntilServiced) {
     EXPECT_FALSE(cpu.nmi_latched());
     cpu.set_nmi_line(true);
     EXPECT_TRUE(cpu.nmi_latched());
+}
+
+TEST(InterruptLineTest, IsWiredOrAcrossDrivers) {
+    auto line = std::make_shared<microlind::InterruptLine>();
+    microlind::InterruptLineDriver first(line);
+    microlind::InterruptLineDriver second(line);
+    first.set(true);
+    second.set(true);
+    first.set(false);
+    EXPECT_TRUE(line->asserted()); // Still held by the second driver.
+    second.set(false);
+    EXPECT_FALSE(line->asserted());
+    EXPECT_EQ(line->rising_edges(), 1u);
+}
+
+TEST(CpuExecutionTest, DeviceAndCpuDriveTheSameIrqLine) {
+    microlind::Cpu cpu(microlind::CpuMode::HD6309);
+    microlind::InterruptLineDriver device(cpu.irq_line());
+    device.set(true);
+    EXPECT_TRUE(cpu.irq_line_asserted());
+    cpu.set_irq_line(true);
+    device.set(false);
+    EXPECT_TRUE(cpu.irq_line_asserted());
+    cpu.set_irq_line(false);
+    EXPECT_FALSE(cpu.irq_line_asserted());
+}
+
+TEST(CpuExecutionTest, ShortNmiPulseIsLatchedAndResetForgetsIt) {
+    microlind::Bus bus;
+    map_memory_around_irq_register(bus);
+    bus.write8(0xFFFC, 0x02);
+    bus.write8(0xFFFD, 0x00);
+    microlind::Cpu cpu(microlind::CpuMode::HD6309);
+    microlind::InterruptLineDriver nmi(cpu.nmi_line());
+    nmi.set(true);
+    nmi.set(false); // Pulse ends before the instruction boundary.
+    EXPECT_FALSE(cpu.nmi_line_asserted());
+    EXPECT_TRUE(cpu.nmi_latched());
+    cpu.reset();
+    EXPECT_FALSE(cpu.nmi_latched());
+    nmi.set(true);
+    nmi.set(false);
+    cpu.set_pc(0x0100);
+    cpu.regs().s = 0x9000;
+    cpu.tick(bus);
+    EXPECT_EQ(cpu.regs().pc, 0x0200);
+    EXPECT_FALSE(cpu.nmi_latched());
 }
 
 TEST(CpuExecutionTest, NativeInterruptFrameStoresWAndRtiRestoresIt) {
@@ -829,7 +946,7 @@ TEST(CpuExecutionTest, MC6809DoesNotExecuteHD6309PrefixedOpcode) {
     cpu.regs().x = 0x1000;
 
     const auto result = cpu.tick(bus);
-    EXPECT_EQ(result.cycles, 1u);
+    EXPECT_EQ(result.cycles, 2u); // prefix and opcode fetches
     EXPECT_EQ(cpu.regs().pc, 0x0202);
     EXPECT_EQ(cpu.regs().x, 0x1000);
     EXPECT_EQ(cpu.regs().md & 0x40, 0);
@@ -846,7 +963,7 @@ TEST(CpuExecutionTest, MC6809DoesNotExecuteNewHD6309DRegisterOpcode) {
     cpu.regs().b = 0xFF;
 
     const auto result = cpu.tick(bus);
-    EXPECT_EQ(result.cycles, 1u);
+    EXPECT_EQ(result.cycles, 2u); // prefix and opcode fetches
     EXPECT_EQ(cpu.regs().pc, 0x0202);
     EXPECT_EQ(cpu.regs().a, 0xFF);
     EXPECT_EQ(cpu.regs().b, 0xFF);
@@ -941,7 +1058,7 @@ TEST(CpuExecutionTest, BrnConsumesOffsetWithoutBranching) {
     cpu.set_pc(0x0100);
 
     const auto result = cpu.tick(bus);
-    EXPECT_EQ(result.cycles, 2u);
+    EXPECT_EQ(result.cycles, 3u);
     EXPECT_EQ(cpu.regs().pc, 0x0102);
 }
 
@@ -1748,9 +1865,11 @@ TEST(CpuExecutionTest, UnsupportedIndexedPostbytesTrapWithoutMemorySideEffects) 
         cpu.regs().b = 0x88;
         cpu.regs().x = 0x2000;
 
+        cpu.regs().s = 0x8000;
         const auto result = cpu.tick(bus);
-        EXPECT_EQ(result.cycles, 1u);
+        EXPECT_EQ(result.cycles, 20u); // opcode, postbyte, then the 18-cycle trap
         EXPECT_EQ(cpu.regs().pc, 0x4567);
+        EXPECT_EQ(cpu.regs().s, 0x8000 - 12);
         EXPECT_NE(cpu.regs().md & 0x40, 0);
         EXPECT_EQ(cpu.regs().x, 0x2000);
         EXPECT_EQ(cpu.regs().a, 0x99);
@@ -1773,7 +1892,7 @@ TEST(CpuExecutionTest, MC6809RejectsHD6309OnlyIndexedPostbytes) {
     cpu.regs().x = 0x2000;
 
     const auto result = cpu.tick(bus);
-    EXPECT_EQ(result.cycles, 1u);
+    EXPECT_EQ(result.cycles, 2u); // opcode, postbyte
     EXPECT_EQ(cpu.regs().pc, 0x0102);
     EXPECT_EQ(cpu.regs().b, 0x88);
     EXPECT_EQ(cpu.regs().md & 0x40, 0);
@@ -1794,8 +1913,9 @@ TEST(CpuExecutionTest, ResolvesHD6309EFWRegisterIndexedAddresses) {
         {"LDB E,X", {0xE6, 0x87}, 0x05, 0x00, 0x0000, 0xE5, 5},
         {"LDB F,X", {0xE6, 0x8A}, 0x00, 0xFC, 0x0000, 0xF2, 5},
         {"LDB W,X", {0xE6, 0x8E}, 0x00, 0x00, 0x0010, 0xA1, 8},
-        {"LDB [E,X]", {0xE6, 0x97}, 0x06, 0x00, 0x0000, 0x5E, 5},
-        {"LDB [F,X]", {0xE6, 0x9A}, 0x00, 0xFD, 0x0000, 0x5F, 5},
+        // Indirect E/F/W timing: sibling-consistent values, see cpu_decode.hpp.
+        {"LDB [E,X]", {0xE6, 0x97}, 0x06, 0x00, 0x0000, 0x5E, 8},
+        {"LDB [F,X]", {0xE6, 0x9A}, 0x00, 0xFD, 0x0000, 0x5F, 8},
         {"LDB [W,X]", {0xE6, 0x9E}, 0x00, 0x00, 0x0012, 0x5A, 8},
     };
 
@@ -1851,10 +1971,10 @@ TEST(CpuExecutionTest, ResolvesHD6309WRelativeIndexedAddresses) {
         {"LDB n,W native", {0xE6, 0xAF, 0x00, 0x04}, 0x2100, 0x01, 0xA4, 6, 0x2100},
         {"LDB ,W++", {0xE6, 0xCF}, 0x2100, 0x00, 0xA0, 7, 0x2102},
         {"LDB ,--W", {0xE6, 0xEF}, 0x2102, 0x00, 0xA0, 7, 0x2100},
-        {"LDB [,W]", {0xE6, 0x90}, 0x2200, 0x00, 0xB0, 4, 0x2200},
-        {"LDB [n,W]", {0xE6, 0xB0, 0x00, 0x04}, 0x2200, 0x00, 0xB4, 9, 0x2200},
-        {"LDB [,W++]", {0xE6, 0xD0}, 0x2200, 0x00, 0xB0, 7, 0x2202},
-        {"LDB [,--W]", {0xE6, 0xF0}, 0x2202, 0x00, 0xB0, 7, 0x2200},
+        {"LDB [,W]", {0xE6, 0x90}, 0x2200, 0x00, 0xB0, 7, 0x2200},
+        {"LDB [n,W]", {0xE6, 0xB0, 0x00, 0x04}, 0x2200, 0x00, 0xB4, 11, 0x2200},
+        {"LDB [,W++]", {0xE6, 0xD0}, 0x2200, 0x00, 0xB0, 10, 0x2202},
+        {"LDB [,--W]", {0xE6, 0xF0}, 0x2202, 0x00, 0xB0, 10, 0x2200},
     };
 
     for (const auto& test : cases) {
@@ -2081,7 +2201,7 @@ TEST(CpuExecutionTest, HD6309OnlyOpcodesAreRejectedInMC6809AndAcceptedInHD6309) 
 
             const auto result = cpu.tick(bus);
             const uint16_t expected_pc = static_cast<uint16_t>(0x0100 + (opcode.bytes[0] == 0x10 || opcode.bytes[0] == 0x11 ? 2 : 1));
-            EXPECT_EQ(result.cycles, 1u);
+            EXPECT_EQ(result.cycles, expected_pc - 0x0100u); // the opcode fetches
             EXPECT_EQ(cpu.regs().pc, expected_pc);
             EXPECT_EQ(cpu.regs().md & 0x40, 0);
         }
@@ -2304,9 +2424,15 @@ TEST(CpuExecutionTest, HD6309DivdByZeroTrapsThroughFFF0Vector) {
     cpu.regs().a = 0x12;
     cpu.regs().b = 0x34;
 
-    EXPECT_EQ(cpu.tick(bus).cycles, 25u);
+    cpu.regs().s = 0x8000;
+    // Three instruction bytes, then the trap: 12 stack writes, the vector and
+    // SWI's dead cycles (the docs give no divide-by-zero timing).
+    EXPECT_EQ(cpu.tick(bus).cycles, 21u);
     EXPECT_EQ(cpu.regs().pc, 0x4567);
     EXPECT_NE(cpu.regs().md & 0x80, 0);
+    EXPECT_EQ(cpu.regs().s, 0x8000 - 12);
+    EXPECT_EQ(bus.read8(0x7FFE), 0x01); // stacked PC: next instruction, $0103
+    EXPECT_EQ(bus.read8(0x7FFF), 0x03);
 }
 
 TEST(CpuExecutionTest, HD6309DivisionByZeroTrapsAcrossAddressingModes) {
@@ -2317,14 +2443,15 @@ TEST(CpuExecutionTest, HD6309DivisionByZeroTrapsAcrossAddressingModes) {
     };
 
     const std::vector<TrapCase> cases = {
-        {"DIVD immediate", {0x11, 0x8D, 0x00}, 25},
-        {"DIVD direct", {0x11, 0x9D, 0x20}, 27},
-        {"DIVD indexed", {0x11, 0xAD, 0x84}, 27},
-        {"DIVD extended", {0x11, 0xBD, 0x20, 0x00}, 28},
-        {"DIVQ immediate", {0x11, 0x8E, 0x00, 0x00}, 36},
-        {"DIVQ direct", {0x11, 0x9E, 0x20}, 36},
-        {"DIVQ indexed", {0x11, 0xAE, 0x84}, 36},
-        {"DIVQ extended", {0x11, 0xBE, 0x20, 0x00}, 37},
+        // Bus cycles up to the zero divisor, then the 18-cycle trap.
+        {"DIVD immediate", {0x11, 0x8D, 0x00}, 21},
+        {"DIVD direct", {0x11, 0x9D, 0x20}, 22},
+        {"DIVD indexed", {0x11, 0xAD, 0x84}, 22},
+        {"DIVD extended", {0x11, 0xBD, 0x20, 0x00}, 23},
+        {"DIVQ immediate", {0x11, 0x8E, 0x00, 0x00}, 22},
+        {"DIVQ direct", {0x11, 0x9E, 0x20}, 23},
+        {"DIVQ indexed", {0x11, 0xAE, 0x84}, 23},
+        {"DIVQ extended", {0x11, 0xBE, 0x20, 0x00}, 24},
     };
 
     for (const auto& test : cases) {
@@ -2346,11 +2473,56 @@ TEST(CpuExecutionTest, HD6309DivisionByZeroTrapsAcrossAddressingModes) {
         cpu.regs().e = 0x56;
         cpu.regs().f = 0x78;
         cpu.regs().x = 0x2000;
+        cpu.regs().s = 0x8000;
 
         const auto result = cpu.tick(bus);
         EXPECT_EQ(result.cycles, test.expected_cycles);
         EXPECT_EQ(cpu.regs().pc, 0x4567);
         EXPECT_NE(cpu.regs().md & 0x80, 0);
+        EXPECT_EQ(cpu.regs().s, 0x8000 - 12);
+    }
+}
+
+TEST(CpuExecutionTest, HD6309TfmAcceptsDAsPointer) {
+    microlind::Bus bus;
+    microlind::test::map_flat_ram(bus);
+    write_bytes(bus, 0x0100, {0x11, 0x38, 0x01}); // TFM D+,X+
+    write_bytes(bus, 0x3000, {0xA1, 0xA2, 0xA3});
+
+    microlind::Cpu cpu(microlind::CpuMode::HD6309);
+    cpu.set_pc(0x0100);
+    cpu.regs().a = 0x30;
+    cpu.regs().b = 0x00;
+    cpu.regs().x = 0x4000;
+    cpu.regs().e = 0x00;
+    cpu.regs().f = 0x03;
+
+    EXPECT_EQ(cpu.tick(bus).cycles, 6u + 3u * 3u);
+    EXPECT_EQ(cpu.regs().pc, 0x0103);
+    EXPECT_EQ(bus.read8(0x4000), 0xA1);
+    EXPECT_EQ(bus.read8(0x4002), 0xA3);
+    EXPECT_EQ(cpu.regs().a, 0x30);
+    EXPECT_EQ(cpu.regs().b, 0x03);
+    EXPECT_EQ(cpu.regs().x, 0x4003);
+    EXPECT_EQ(cpu.regs().md & 0x40, 0);
+}
+
+TEST(CpuExecutionTest, LeaXYSetOnlyZAndLeaSUSetNoFlags) {
+    for (const auto mode : {microlind::CpuMode::MC6809, microlind::CpuMode::HD6309}) {
+        for (const uint8_t opcode : {0x30, 0x31, 0x32, 0x33}) {
+            SCOPED_TRACE(::testing::Message() << std::hex << int(opcode));
+            microlind::Bus bus;
+            microlind::test::map_flat_ram(bus);
+            write_bytes(bus, 0x0100, {opcode, 0x84}); // LEAr ,X
+            microlind::Cpu cpu(mode);
+            cpu.set_pc(0x0100);
+            cpu.regs().x = 0x0000;
+            cpu.regs().cc = microlind::CC_N | microlind::CC_V | microlind::CC_C;
+            cpu.tick(bus);
+            const bool xy = opcode == 0x30 || opcode == 0x31;
+            EXPECT_EQ(cpu.regs().cc, xy ? (microlind::CC_N | microlind::CC_V | microlind::CC_C | microlind::CC_Z)
+                                        : (microlind::CC_N | microlind::CC_V | microlind::CC_C));
+        }
     }
 }
 

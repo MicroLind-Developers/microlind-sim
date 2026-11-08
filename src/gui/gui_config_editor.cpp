@@ -96,14 +96,14 @@ void check_pld(GuiState& state) {
     const auto config = state.config_editor.effective_config();
     if (!config.logic.present) return;
     std::string error;
-    const auto devices = cli::load_board_logic_devices(config.logic, error);
+    const auto devices = app::load_board_logic_devices(config.logic, error);
     if (!devices) {
         state.config_editor_pld_issues.push_back({"PLD_LOGIC", error, false});
         return;
     }
-    for (const auto& issue : cli::validate_hardware_config_against_logic(config, *devices)) {
-        state.config_editor_pld_issues.push_back({"PLD_LOGIC", cli::format_logic_validation_issue(issue),
-            config.logic.bus_mode != BusDecodeMode::Route || issue.severity == cli::LogicValidationSeverity::Warning});
+    for (const auto& issue : app::validate_hardware_config_against_logic(config, *devices)) {
+        state.config_editor_pld_issues.push_back({"PLD_LOGIC", app::format_logic_validation_issue(issue),
+            config.logic.bus_mode != BusDecodeMode::Route || issue.severity == app::LogicValidationSeverity::Warning});
     }
 }
 

@@ -65,7 +65,7 @@ struct SessionDefinition {
     std::filesystem::path rom_path;
     std::filesystem::path cf_path;
     std::string layout_ini;
-    cli::RomFormat rom_format{cli::RomFormat::Ihex};
+    app::RomFormat rom_format{app::RomFormat::Ihex};
     uint16_t raw_base{0x8000};
     uint32_t cf_sectors{};
     std::optional<CpuMode> mode;
@@ -74,8 +74,8 @@ struct SessionDefinition {
     std::vector<Watchpoint> watchpoints;
 };
 
-[[nodiscard]] std::optional<cli::RomFormat> parse_rom_format(std::string value);
-[[nodiscard]] const char* rom_format_name(cli::RomFormat format);
+[[nodiscard]] std::optional<app::RomFormat> parse_rom_format(std::string value);
+[[nodiscard]] const char* rom_format_name(app::RomFormat format);
 [[nodiscard]] const char* cpu_mode_name(CpuMode mode);
 [[nodiscard]] std::string hex_encode(std::string_view value);
 [[nodiscard]] std::optional<std::string> hex_decode(std::string_view value);

@@ -181,7 +181,7 @@ TEST(SerialPtyTest, TrueRunBootsAndEchoesOnBothPortsWithoutGuiPolling) {
         file.write(reinterpret_cast<const char*>(rom.data()), static_cast<std::streamsize>(rom.size()));
         ASSERT_TRUE(file.good());
     }
-    ASSERT_TRUE(runtime.load_rom(rom_path, microlind::cli::RomFormat::Raw, 0xE000));
+    ASSERT_TRUE(runtime.load_rom(rom_path, microlind::app::RomFormat::Raw, 0xE000));
     ASSERT_TRUE(runtime.set_serial_pty_enabled(false, true));
     ASSERT_TRUE(runtime.set_serial_pty_enabled(true, true));
     const auto paths = runtime.debugger_snapshot().serial.pty_paths;

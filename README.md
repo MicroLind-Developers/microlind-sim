@@ -10,10 +10,12 @@ debugger GUI.
 - `include/microlind/` public headers for bus, CPU, clock, simulator, devices,
   app-layer helpers, and PLD logic support.
 - `src/` implementations.
-- `src/devices/` RAM/ROM, banked RAM, memory mapper, serial, IRQ controller,
-  and CompactFlash devices.
-- `src/cli/` interactive CLI, image loading, hardware config parsing, and
-  simulator setup.
+- `src/devices/` RAM/ROM, banked RAM, memory mapper, serial, parallel, VDC,
+  IRQ controller, CompactFlash devices, and the stage-3 privilege gate.
+- `src/app/` app layer shared by the CLI and GUI: hardware config parsing,
+  image loading, machine building (`build_machine`), disassembler, and the
+  debugger session.
+- `src/cli/` interactive CLI.
 - `src/gui/` ImGui/SDL debugger GUI.
 - `docs/` hardware config, PLD logic plan, and reference material.
 
@@ -209,7 +211,7 @@ signals. See `docs/logic-plan.md` for details and parser limits.
 - Continue cycle-accuracy audits against reference material and hardware traces.
 - Flesh out bus arbitration, wait states, and hardware-trace interrupt timing
   details.
-- Add device modules: parallel I/O, video/sound stubs, and deeper CF
-  timing/interrupt behavior.
+- Add a sound device stub (the PLD already decodes `SND_EN`), deepen VDC
+  graphics and timing, and add deeper CF timing/interrupt behavior.
 - Continue expanding tests for CPU edge cases, micro-op parity, device behavior,
   and GUI-adjacent session state.

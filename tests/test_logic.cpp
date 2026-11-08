@@ -283,7 +283,7 @@ TEST(BoardLogicTest, DecodesIoRangesAndMapperRegisterSelect) {
 
 TEST(BoardLogicTest, MatchesConfiguredHardwareMapForRepresentativeAddresses) {
     std::string error;
-    const auto cfg = microlind::cli::load_hardware_config("examples/hw.cfg", error);
+    const auto cfg = microlind::app::load_hardware_config("examples/hw.cfg", error);
     ASSERT_TRUE(cfg.has_value()) << error;
     ASSERT_TRUE(cfg->logic.present);
     EXPECT_EQ(cfg->logic.signal_logic_path, std::filesystem::path("examples/signal-logic.pld"));
@@ -302,13 +302,13 @@ TEST(BoardLogicTest, MatchesConfiguredHardwareMapForRepresentativeAddresses) {
     EXPECT_EQ(cfg->video.vram_size, 65536u);
     const auto devices = load_board_logic_devices();
 
-    const auto issues = microlind::cli::validate_hardware_config_against_logic(*cfg, devices);
+    const auto issues = microlind::app::validate_hardware_config_against_logic(*cfg, devices);
     EXPECT_THAT(issues, IsEmpty());
 }
 
 TEST(BoardLogicTest, ReportsHardwareConfigDecodeMismatches) {
     std::string error;
-    auto cfg = microlind::cli::load_hardware_config("examples/hw.cfg", error);
+    auto cfg = microlind::app::load_hardware_config("examples/hw.cfg", error);
     ASSERT_TRUE(cfg.has_value()) << error;
     ASSERT_TRUE(cfg->cf.present);
     ASSERT_TRUE(cfg->serial.present);
@@ -316,7 +316,7 @@ TEST(BoardLogicTest, ReportsHardwareConfigDecodeMismatches) {
 
     cfg->cf.start = cfg->serial.start;
     cfg->cf.end = cfg->serial.end;
-    const auto issues = microlind::cli::validate_hardware_config_against_logic(*cfg, devices);
+    const auto issues = microlind::app::validate_hardware_config_against_logic(*cfg, devices);
 
     ASSERT_THAT(issues, ::testing::Not(IsEmpty()));
     bool found_cf_issue = false;
@@ -332,7 +332,7 @@ TEST(BoardLogicTest, ReportsHardwareConfigDecodeMismatches) {
 TEST(BoardLogicTest, GeneratesPartialHardwareConfigForVisualValidation) {
     const auto devices = load_board_logic_devices();
 
-    const std::string generated = microlind::cli::generate_partial_hardware_config_from_logic(devices);
+    const std::string generated = microlind::app::generate_partial_hardware_config_from_logic(devices);
 
     EXPECT_THAT(generated, HasSubstr("# Partial hw.cfg generated from PLD decode logic."));
     EXPECT_THAT(generated, HasSubstr("[ROM]\nSTART=0xE000\nEND=0xF3FF"));
@@ -346,6 +346,84 @@ TEST(BoardLogicTest, GeneratesPartialHardwareConfigForVisualValidation) {
     EXPECT_THAT(generated, HasSubstr("WINDOW_0=0x0000-0x3FFF"));
     EXPECT_THAT(generated, HasSubstr("WINDOW_3=0xC000-0xDFFF"));
     EXPECT_THAT(generated, HasSubstr("# EXP_EN: 0xF680-0xF7FF"));
+}
+
+void expect_same_decode(
+    const microlind::logic::BoardDecodeResult& expected,
+    const microlind::logic::BoardDecodeResult& actual,
+    const BoardSignals& signals) {
+    SCOPED_TRACE(::testing::Message() << "address=0x" << std::hex << signals.address << " mapper=" << int(signals.mapper_bits)
+                                      << " rw=" << signals.rw << " e=" << signals.e << " q=" << signals.q
+                                      << " ba=" << signals.ba << " bs=" << signals.bs << " breq=" << signals.breq
+                                      << " mem=" << signals.memory_enable << " map=" << signals.mapper_enable);
+    EXPECT_EQ(expected.errors, actual.errors);
+    const bool same = expected.rw1 == actual.rw1 && expected.mem_wr == actual.mem_wr && expected.mem_rd == actual.mem_rd
+        && expected.bavail == actual.bavail && expected.rd == actual.rd && expected.wr == actual.wr
+        && expected.rom_en == actual.rom_en && expected.raml_en == actual.raml_en && expected.ramh_en == actual.ramh_en
+        && expected.ramx_en == actual.ramx_en && expected.io_en == actual.io_en && expected.map_rd == actual.map_rd
+        && expected.bank_sel0 == actual.bank_sel0 && expected.bank_sel1 == actual.bank_sel1
+        && expected.bank_select == actual.bank_select && expected.mapper_register_en == actual.mapper_register_en
+        && expected.irq_en == actual.irq_en && expected.ps2_en == actual.ps2_en && expected.cf_en == actual.cf_en
+        && expected.par_en == actual.par_en && expected.ser_en == actual.ser_en && expected.vdc_en == actual.vdc_en
+        && expected.snd_en == actual.snd_en && expected.exp_en == actual.exp_en;
+    EXPECT_TRUE(same);
+}
+
+BoardSignals control_signals(uint16_t address, uint8_t mapper_bits, unsigned controls) {
+    return BoardSignals{
+        .address = address,
+        .mapper_bits = mapper_bits,
+        .rw = (controls & 0x01) != 0,
+        .e = (controls & 0x02) != 0,
+        .q = (controls & 0x04) != 0,
+        .ba = (controls & 0x08) != 0,
+        .bs = (controls & 0x10) != 0,
+        .breq = (controls & 0x20) != 0,
+        .memory_enable = (controls & 0x40) != 0,
+        .mapper_enable = (controls & 0x80) != 0,
+    };
+}
+
+TEST(CompiledBoardLogicTest, MatchesInterpretedDecodeForProjectPlds) {
+    const auto devices = load_board_logic_devices();
+    const auto compiled = microlind::logic::compile_board_logic(devices);
+    ASSERT_TRUE(compiled.ok);
+
+    const auto check = [&](const BoardSignals& signals) {
+        expect_same_decode(
+            microlind::logic::decode_board_logic(devices, signals),
+            microlind::logic::decode_board_logic(compiled, signals),
+            signals);
+    };
+
+    // Default bus signals across the address space, and every address in
+    // the I/O page where the address PLD decodes the low bits.
+    for (uint32_t address = 0; address <= 0xFFFF; address += 7) check(BoardSignals{.address = uint16_t(address)});
+    for (uint32_t address = 0xF000; address <= 0xFFFF; ++address) check(BoardSignals{.address = uint16_t(address)});
+    // Every mapper bank value across representative addresses.
+    for (uint8_t mapper = 0; mapper < 8; ++mapper) {
+        for (uint32_t address = 0; address <= 0xFFFF; address += 0x3FF) check(control_signals(uint16_t(address), mapper, 0xFF));
+    }
+    // Every combination of bus control signals.
+    for (unsigned controls = 0; controls < 0x100; ++controls) {
+        for (const uint16_t address : {0x0000, 0x4001, 0xC002, 0xE000, 0xF400, 0xF404, 0xF418, 0xF430, 0xF680, 0xFFFE}) {
+            check(control_signals(address, uint8_t(controls & 0x07), controls));
+        }
+    }
+}
+
+TEST(CompiledBoardLogicTest, FallsBackToInterpreterWhenSignalsAreMissing) {
+    auto devices = load_board_logic_devices();
+    const auto broken = microlind::logic::parse_pld("Name Broken; Device G22V10; RW1 = RW & NOT_A_PIN;");
+    ASSERT_TRUE(broken.ok());
+    devices.signal_logic = broken.device;
+
+    const auto compiled = microlind::logic::compile_board_logic(devices);
+    EXPECT_FALSE(compiled.ok);
+    const BoardSignals signals{.address = 0xF430};
+    const auto expected = microlind::logic::decode_board_logic(devices, signals);
+    ASSERT_FALSE(expected.ok());
+    expect_same_decode(expected, microlind::logic::decode_board_logic(compiled, signals), signals);
 }
 
 } // namespace

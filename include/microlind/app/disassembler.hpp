@@ -8,7 +8,7 @@ class Bus;
 class Cpu;
 }
 
-namespace microlind::cli {
+namespace microlind::app {
 
 struct Disasm {
     std::string text;
@@ -17,4 +17,4 @@ struct Disasm {
 
 Disasm disassemble(Bus& bus, Cpu& cpu, uint16_t pc);
 
-} // namespace microlind::cli
+} // namespace microlind::app

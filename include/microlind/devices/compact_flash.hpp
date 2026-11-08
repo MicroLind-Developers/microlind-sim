@@ -51,6 +51,7 @@ public:
     uint8_t read8(uint16_t offset) override;
     uint8_t peek8(uint16_t offset) override;
     void write8(uint16_t offset, uint8_t value) override;
+    [[nodiscard]] bool wants_phase_ticks() const override { return false; }
     void tick(uint32_t cycles) override;
     // Optional deterministic data-command latency for controller concurrency tests.
     void set_command_delay_cycles(uint32_t cycles) { command_delay_cycles_ = cycles; }

@@ -23,6 +23,8 @@ public:
     uint8_t read8(uint16_t offset) override;
     uint8_t peek8(uint16_t offset) override;
     void write8(uint16_t offset, uint8_t value) override;
+    [[nodiscard]] bool wants_phase_ticks() const override { return false; }
+    [[nodiscard]] bool wants_ticks() const override { return false; }
 
     [[nodiscard]] uint8_t selected_register() const { return selected_register_; }
     [[nodiscard]] uint8_t status() const;

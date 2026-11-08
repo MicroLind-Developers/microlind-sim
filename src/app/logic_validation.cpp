@@ -6,7 +6,7 @@
 #include <sstream>
 #include <utility>
 
-namespace microlind::cli {
+namespace microlind::app {
 namespace {
 
 struct AddressRange {
@@ -394,4 +394,4 @@ std::string generate_partial_hardware_config_from_logic(const microlind::logic::
     return out.str();
 }
 
-} // namespace microlind::cli
+} // namespace microlind::app

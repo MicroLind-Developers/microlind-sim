@@ -9,7 +9,7 @@
 #include "microlind/app/hardware_config.hpp"
 #include "microlind/logic.hpp"
 
-namespace microlind::cli {
+namespace microlind::app {
 
 enum class LogicValidationSeverity {
     Error,
@@ -39,4 +39,4 @@ std::vector<LogicValidationIssue> validate_hardware_config_against_logic(
 std::string generate_partial_hardware_config_from_logic(const microlind::logic::BoardLogicDevices& devices);
 std::string format_logic_validation_issue(const LogicValidationIssue& issue);
 
-} // namespace microlind::cli
+} // namespace microlind::app

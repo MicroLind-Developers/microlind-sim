@@ -147,7 +147,7 @@ Parser changes:
 - add `VideoConfig` to `HardwareConfig`.
 - parse `[VIDEO]` or `[VDC]`.
 - require a two-byte I/O window for the first model.
-- include the device in `build_sim()`.
+- include the device in `build_machine()`.
 - include the device in PLD validation/generation if the address PLD exposes a
   `VID_EN`/`VDC_EN` signal later.
 
@@ -270,7 +270,7 @@ GUI-adjacent tests:
 
 - Add `VideoConfig` to hardware config.
 - Parse `[VIDEO]` / `[VDC]`.
-- Add VDC construction in `build_sim()`.
+- Add VDC construction in `build_machine()`.
 - Map the VDC as `BusDeviceSelect::Video`.
 - Update `examples/hw.cfg` and `docs/hardware-config.md`.
 - Add SimSession VDC snapshot support.

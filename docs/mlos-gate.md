@@ -1,8 +1,9 @@
 # Stage-3 MLOS privilege gate and timer subset
 
-The banked motherboard builder enables a behavioral I/O-write gate. Generic
-flat-memory CPU-test buses remain unchanged unless explicitly enabled with
-`Bus::enable_privilege_gate(true)`. The latch starts locked; qualified reset
+The banked motherboard builder installs a behavioral I/O-write gate, the
+`devices::PrivilegeGate` bus policy. Generic flat-memory CPU-test buses have
+no policy unless one is installed with
+`bus.set_policy(std::make_unique<devices::PrivilegeGate>())`. The latch starts locked; qualified reset
 vector reads unlock before ROM's first map write.
 
 Qualified VectorRead bus cycles with BA=0/BS=1 and addresses FFFA–FFFF unlock
@@ -14,9 +15,8 @@ All reads and their normal device side effects, and ordinary/common RAM
 writes, remain available. F405 read/peek bit7 is 1=privileged, 0=locked; mask
 $80, since lower bits are unspecified. The simulator chooses zero lower bits.
 
-CPU accesses expose BA/BS=0/0 normally and 0/1 for vector entry. Deferred and
-microcycle accesses apply the latch/write decision at E-high/Q-low in program
-order. The mode is retained independently of process state; ROM entry code
+CPU accesses expose BA/BS=0/0 normally and 0/1 for vector entry. CPU bus
+cycles apply the latch/write decision at E-high/Q-low in program order. The mode is retained independently of process state; ROM entry code
 must preserve pre-SWI privilege before IRQ bridges and use explicit nested
 continuations. Reading F405 after SWI cannot recover the previous privilege.
 
@@ -71,5 +71,5 @@ repository's `make -C mlos acceptance` boots real ROM/core/services/CMOC program
 and exercises CF corruption, modules, IPC, preemption, shell/files, cancellation,
 read-only dirty mounts, drive removal/recovery and service-loss diagnostics in
 both engines. See its `mlos/docs/runtime-stages.md` for limits and measured costs.
-The full simulator suite currently passes 222/223; the pre-existing BoardLogic
-representative-address fixture lacks a LOGIC section in examples/hw.cfg.
+The full simulator suite passes (248 tests, 2026-11-08); `examples/hw.cfg`
+carries the `[PLD_LOGIC]` section the BoardLogic fixture needs.

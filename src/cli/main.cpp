@@ -23,7 +23,7 @@
 #include "microlind/simulator.hpp"
 
 using namespace microlind;
-using namespace microlind::cli;
+using namespace microlind::app;
 
 static void print_help() {
     std::cout << "Commands:\n"
@@ -162,19 +162,16 @@ int main(int argc, char** argv) {
         std::cout << "Loaded hardware config from " << config_path << "\n";
     }
 
-    std::vector<std::string> build_diagnostics;
-    Simulator sim = build_sim(
-        mode,
-        current_image ? &*current_image : nullptr,
-        hw_cfg ? &*hw_cfg : nullptr,
-        &serial_dev,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        nullptr,
-        &build_diagnostics);
-    print_build_diagnostics(build_diagnostics);
+    // Builds the machine for the current image and config, and prints its
+    // build diagnostics.
+    auto build = [&] {
+        Machine machine = build_machine(
+            mode, current_image ? &*current_image : nullptr, hw_cfg ? &*hw_cfg : nullptr);
+        serial_dev = machine.devices.serial;
+        print_build_diagnostics(machine.diagnostics);
+        return std::move(machine.sim);
+    };
+    Simulator sim = build();
 
     std::array<microlind::app::SerialPty, 2> serial_ports;
     auto transmit_serial = [&](std::size_t channel, uint8_t value) {
@@ -360,10 +357,8 @@ int main(int argc, char** argv) {
             }
             current_image = load_image(path, f, base);
             if (!current_image) { std::cout << "Failed to load image\n"; continue; }
-            build_diagnostics.clear();
-            sim = build_sim(mode, &*current_image, hw_cfg ? &*hw_cfg : nullptr, &serial_dev, nullptr, nullptr, nullptr, nullptr, nullptr, &build_diagnostics);
+            sim = build();
             bind_serial_ports();
-            print_build_diagnostics(build_diagnostics);
             std::cout << "Image loaded and CPU reset.\n";
         } else if (cmd == "loadcfg") {
             std::string path;
@@ -375,10 +370,8 @@ int main(int argc, char** argv) {
                 continue;
             }
             hw_cfg = std::move(cfg);
-            build_diagnostics.clear();
-            sim = build_sim(mode, current_image ? &*current_image : nullptr, hw_cfg ? &*hw_cfg : nullptr, &serial_dev, nullptr, nullptr, nullptr, nullptr, nullptr, &build_diagnostics);
+            sim = build();
             bind_serial_ports();
-            print_build_diagnostics(build_diagnostics);
             std::cout << "Hardware config loaded and CPU reset.\n";
         } else if (cmd == "loadcf") {
             std::string path;
@@ -403,10 +396,8 @@ int main(int argc, char** argv) {
                     continue;
                 }
             }
-            build_diagnostics.clear();
-            sim = build_sim(mode, current_image ? &*current_image : nullptr, hw_cfg ? &*hw_cfg : nullptr, &serial_dev, nullptr, nullptr, nullptr, nullptr, nullptr, &build_diagnostics);
+            sim = build();
             bind_serial_ports();
-            print_build_diagnostics(build_diagnostics);
             std::cout << "CF disk image loaded and CPU reset.\n";
         } else if (cmd == "pldcfg") {
             std::string signal_path;

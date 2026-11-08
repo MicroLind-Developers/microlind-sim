@@ -14,11 +14,12 @@
 #include "microlind/devices/interrupt_controller.hpp"
 #include "microlind/devices/memory.hpp"
 #include "microlind/devices/memory_mapper.hpp"
+#include "microlind/devices/privilege_gate.hpp"
 #include "microlind/devices/parallel.hpp"
 #include "microlind/devices/serial.hpp"
 #include "microlind/devices/vdc.hpp"
 
-namespace microlind::cli {
+namespace microlind::app {
 namespace {
 
 struct AddressRange {
@@ -70,27 +71,28 @@ bool image_byte_at(const LoadedImage* image, uint32_t address, uint8_t& out) {
     return true;
 }
 
-uint8_t mapper_bits_for_address(
-    const HardwareConfig& cfg,
-    const std::shared_ptr<microlind::devices::MapperState>& mapper_state,
-    uint16_t address) {
-    if (!cfg.mapper.present || !mapper_state) return 0;
-
-    for (std::size_t i = 0; i < cfg.mapper.windows.size(); ++i) {
-        const auto& window = cfg.mapper.windows[i];
-        if (window.present && window.start <= address && address <= window.end) {
-            return static_cast<uint8_t>(mapper_state->bank[i] & 0x07);
+// Mapper window driving each CPU address (-1 = none), per
+// mapper_bits_for_address(). Bank values are still read live.
+std::shared_ptr<const std::vector<int8_t>> mapper_window_table(const HardwareConfig& cfg) {
+    auto table = std::make_shared<std::vector<int8_t>>(0x10000, int8_t{-1});
+    if (!cfg.mapper.present) return table;
+    for (uint32_t address = 0; address <= 0xFFFF; ++address) {
+        int8_t window = -1;
+        for (std::size_t i = 0; i < cfg.mapper.windows.size(); ++i) {
+            const auto& w = cfg.mapper.windows[i];
+            if (w.present && w.start <= address && address <= w.end) {
+                window = static_cast<int8_t>(i);
+                break;
+            }
         }
+        if (window < 0 && cfg.ram.present && cfg.ram.bank_size != 0 && address >= cfg.ram.start
+            && address <= cfg.ram.end) {
+            const std::size_t index = (address - cfg.ram.start) / cfg.ram.bank_size;
+            if (index < 4) window = static_cast<int8_t>(index);
+        }
+        (*table)[address] = window;
     }
-
-    if (!cfg.ram.present || cfg.ram.bank_size == 0 || address < cfg.ram.start || address > cfg.ram.end) {
-        return 0;
-    }
-
-    const uint32_t offset = static_cast<uint32_t>(address - cfg.ram.start);
-    const std::size_t window = static_cast<std::size_t>(offset / cfg.ram.bank_size);
-    if (window >= 4) return 0;
-    return static_cast<uint8_t>(mapper_state->bank[window] & 0x07);
+    return table;
 }
 
 BusDeviceSelect select_from_decode(const microlind::logic::BoardDecodeResult& decoded) {
@@ -119,19 +121,10 @@ std::string bus_decode_mode_name(BusDecodeMode mode) {
 
 } // namespace
 
-Simulator build_sim(
-    CpuMode mode,
-    const LoadedImage* image,
-    const HardwareConfig* cfg,
-    microlind::devices::XR88C92** serial_out,
-    std::function<void(uint8_t)> serial_tx,
-    std::shared_ptr<microlind::devices::MapperState>* mapper_state_out,
-    microlind::devices::CompactFlash** cf_out,
-    microlind::devices::W65C22** parallel_out,
-    microlind::devices::Vdc8568** vdc_out,
-    std::vector<std::string>* diagnostics_out,
-    microlind::devices::CompactFlash** cf2_out) {
-    Simulator sim(mode, cfg ? cfg->cpu_hz : 1'000'000);
+Machine build_machine(CpuMode mode, const LoadedImage* image, const HardwareConfig* cfg, MachineOptions options) {
+    Machine machine{Simulator(mode, cfg ? cfg->cpu_hz : 1'000'000), {}, {}};
+    Simulator& sim = machine.sim;
+    std::vector<std::string>& diagnostics = machine.diagnostics;
     using microlind::devices::BankedMemory;
     using microlind::devices::CompactFlash;
     using microlind::devices::InterruptController;
@@ -155,32 +148,25 @@ Simulator build_sim(
     std::shared_ptr<microlind::logic::BoardLogicDevices> logic_devices;
 
     if (cfg) {
-        const auto irq_line = sim.cpu().irq_line_state();
-        irq_controller = std::make_unique<InterruptController>([irq_line](bool asserted) {
-            *irq_line = asserted;
-        });
+        irq_controller = std::make_unique<InterruptController>(
+            [driver = InterruptLineDriver(sim.cpu().irq_line())](bool asserted) { driver.set(asserted); });
         irq_controller_raw = irq_controller.get();
     }
 
-    if (cfg && cfg->logic.present && diagnostics_out) {
+    if (cfg && cfg->logic.present) {
         std::string error;
         if (const auto devices = load_board_logic_devices(cfg->logic, error)) {
             logic_devices = std::make_shared<microlind::logic::BoardLogicDevices>(*devices);
             const auto issues = validate_hardware_config_against_logic(*cfg, *logic_devices);
             if (issues.empty()) {
-                diagnostics_out->push_back("PLD validation OK.");
+                diagnostics.push_back("PLD validation OK.");
             } else {
                 for (const auto& issue : issues) {
-                    diagnostics_out->push_back("PLD validation " + format_logic_validation_issue(issue));
+                    diagnostics.push_back("PLD validation " + format_logic_validation_issue(issue));
                 }
             }
         } else {
-            diagnostics_out->push_back("PLD validation unavailable: " + error);
-        }
-    } else if (cfg && cfg->logic.present) {
-        std::string error;
-        if (const auto devices = load_board_logic_devices(cfg->logic, error)) {
-            logic_devices = std::make_shared<microlind::logic::BoardLogicDevices>(*devices);
+            diagnostics.push_back("PLD validation unavailable: " + error);
         }
     }
 
@@ -311,7 +297,7 @@ Simulator build_sim(
     }
 
     if (cfg && cfg->serial.present) {
-        auto on_tx = std::move(serial_tx);
+        auto on_tx = std::move(options.serial_tx);
         if (!on_tx) {
             on_tx = [](uint8_t ch) {
                 if (std::isprint(static_cast<unsigned char>(ch))) {
@@ -380,7 +366,7 @@ Simulator build_sim(
 
     if (cfg && cfg->mapper.present && mapper_state) {
         // This is the stage-3 motherboard profile, including the fixed F405 latch.
-        sim.bus().enable_privilege_gate(true);
+        sim.bus().set_policy(std::make_unique<microlind::devices::PrivilegeGate>());
         std::vector<uint16_t> addrs;
         for (int i = 0; i < 4; ++i) {
             if (cfg->mapper.bank_reg[i] != 0) addrs.push_back(cfg->mapper.bank_reg[i]);
@@ -413,10 +399,16 @@ Simulator build_sim(
     }
 
     if (cfg && cfg->logic.present && logic_devices && cfg->logic.bus_mode != BusDecodeMode::RangeMap) {
-        const HardwareConfig cfg_copy = *cfg;
-        sim.bus().set_decoder(cfg->logic.bus_mode, [logic_devices, mapper_state, cfg_copy](const BusSignals& signals) {
-            const uint8_t mapper_bits = mapper_bits_for_address(cfg_copy, mapper_state, signals.address);
-            auto decoded = microlind::logic::decode_board_logic(*logic_devices, microlind::logic::BoardSignals{
+        auto compiled = std::make_shared<const microlind::logic::CompiledBoardLogic>(
+            microlind::logic::compile_board_logic(*logic_devices));
+        auto windows = mapper_window_table(*cfg);
+        sim.bus().set_decoder(cfg->logic.bus_mode, [compiled, mapper_state, windows](const BusSignals& signals) {
+            uint8_t mapper_bits = 0;
+            if (mapper_state) {
+                const int8_t window = (*windows)[signals.address];
+                if (window >= 0) mapper_bits = static_cast<uint8_t>(mapper_state->bank[window] & 0x07);
+            }
+            auto decoded = microlind::logic::decode_board_logic(*compiled, microlind::logic::BoardSignals{
                 .address = signals.address,
                 .mapper_bits = mapper_bits,
                 .rw = signals.rw,
@@ -438,30 +430,20 @@ Simulator build_sim(
             const BusDeviceSelect select = select_from_decode(decoded);
             return BusDecodeResult{select, select != BusDeviceSelect::None, {}};
         });
-        if (diagnostics_out) {
-            diagnostics_out->push_back("PLD bus mode: " + bus_decode_mode_name(cfg->logic.bus_mode) + ".");
-        }
+        diagnostics.push_back("PLD bus mode: " + bus_decode_mode_name(cfg->logic.bus_mode) + ".");
     }
 
     sim.reset_from_vector();
 
-    if (serial_out) {
-        *serial_out = serial_dev_raw;
-    }
-    if (mapper_state_out) {
-        *mapper_state_out = mapper_state;
-    }
-    if (cf_out) {
-        *cf_out = cf_dev_raw;
-    }
-    if (cf2_out) *cf2_out = cf2_dev_raw;
-    if (parallel_out) {
-        *parallel_out = parallel_dev_raw;
-    }
-    if (vdc_out) {
-        *vdc_out = vdc_dev_raw;
-    }
-    return sim;
+    machine.devices = DeviceHandles{
+        .serial = serial_dev_raw,
+        .parallel = parallel_dev_raw,
+        .vdc = vdc_dev_raw,
+        .cf = cf_dev_raw,
+        .cf2 = cf2_dev_raw,
+        .mapper_state = mapper_state,
+    };
+    return machine;
 }
 
-} // namespace microlind::cli
+} // namespace microlind::app

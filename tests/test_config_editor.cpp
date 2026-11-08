@@ -17,7 +17,7 @@ std::string read_file(const std::filesystem::path& path) {
     return contents.str();
 }
 
-bool errors(const microlind::cli::HardwareConfig& config) {
+bool errors(const microlind::app::HardwareConfig& config) {
     const auto issues = microlind::app::validate_config(config);
     return std::any_of(issues.begin(), issues.end(), [](const auto& issue) { return !issue.warning; });
 }
@@ -37,7 +37,7 @@ TEST(ConfigEditorTest, NewBoardDefaultsValidateAndRoundTripAllDeviceSettings) {
     std::string error;
     ASSERT_TRUE(editor.save(filename, error)) << error;
     EXPECT_FALSE(editor.modified);
-    const auto loaded = microlind::cli::load_hardware_config(filename, error);
+    const auto loaded = microlind::app::load_hardware_config(filename, error);
     ASSERT_TRUE(loaded) << error;
     EXPECT_EQ(loaded->roms.size(), 2);
     EXPECT_EQ(loaded->ram.available, 524288);
@@ -77,7 +77,7 @@ TEST(ConfigEditorTest, SaveAsRebasesFilesAndRetainsCommentsAndUnknownSettings) {
     const auto original = editor.effective_config();
     editor.config.cf.sectors = 1024;
     ASSERT_TRUE(editor.save(second, error)) << error;
-    const auto loaded = microlind::cli::load_hardware_config(second, error);
+    const auto loaded = microlind::app::load_hardware_config(second, error);
     ASSERT_TRUE(loaded) << error;
     EXPECT_EQ(std::filesystem::absolute(loaded->cf.image_path).lexically_normal(), original.cf.image_path);
     EXPECT_EQ(std::filesystem::absolute(loaded->logic.address_logic_path).lexically_normal(), original.logic.address_logic_path);
@@ -108,12 +108,12 @@ TEST(ConfigEditorTest, DisabledDevicesAreOmittedAndDraftCanBeRestored) {
     editor.config.video.present = false;
     editor.rom_enabled = false;
     ASSERT_TRUE(editor.save(filename, error)) << error;
-    const auto loaded = microlind::cli::load_hardware_config(filename, error);
+    const auto loaded = microlind::app::load_hardware_config(filename, error);
     ASSERT_TRUE(loaded);
     EXPECT_TRUE(loaded->roms.empty());
     EXPECT_FALSE(loaded->video.present);
     EXPECT_EQ(editor.config.video.start, 0xF440); // disabled values retained in the draft
-    auto sim = microlind::cli::build_sim(microlind::CpuMode::HD6309, nullptr, &*loaded);
+    auto sim = microlind::app::build_machine(microlind::CpuMode::HD6309, nullptr, &*loaded).sim;
     sim.bus().write8(0x0000, 0x5A);
     EXPECT_EQ(sim.bus().peek8(0x0000), 0x5A);
     EXPECT_EQ(sim.bus().peek8(0xF440), 0xFF);
@@ -168,8 +168,8 @@ TEST(ConfigEditorTest, ValidationFindsCollisionsIrqReservationAndMapperErrors) {
 }
 
 TEST(ConfigEditorTest, ConfigWithNoMemoryDoesNotFallBackToDefaultBoard) {
-    microlind::cli::HardwareConfig config;
-    auto sim = microlind::cli::build_sim(microlind::CpuMode::HD6309, nullptr, &config);
+    microlind::app::HardwareConfig config;
+    auto sim = microlind::app::build_machine(microlind::CpuMode::HD6309, nullptr, &config).sim;
     EXPECT_EQ(sim.bus().map_summary().size(), 1); // only the fixed IRQ register
     sim.bus().write8(0x0000, 0x5A);
     EXPECT_EQ(sim.bus().peek8(0x0000), 0xFF);

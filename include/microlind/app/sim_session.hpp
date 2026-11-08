@@ -17,6 +17,7 @@
 #include "microlind/app/hardware_config.hpp"
 #include "microlind/app/image_loader.hpp"
 #include "microlind/app/serial_pty.hpp"
+#include "microlind/app/sim_builder.hpp"
 #include "microlind/logic.hpp"
 
 namespace microlind::devices {
@@ -219,7 +220,7 @@ public:
     [[nodiscard]] CpuMode mode() const { return mode_; }
     void set_mode(CpuMode mode);
 
-    bool load_rom(const std::filesystem::path& path, cli::RomFormat format, uint16_t raw_base);
+    bool load_rom(const std::filesystem::path& path, app::RomFormat format, uint16_t raw_base);
     bool load_hardware_config(const std::filesystem::path& path);
     bool attach_cf_image(const std::filesystem::path& path, uint32_t minimum_sectors);
     bool remove_cf_image();
@@ -272,7 +273,7 @@ public:
     [[nodiscard]] const std::vector<InstructionTraceEntry>& trace() const { return trace_; }
     void clear_trace();
 
-    [[nodiscard]] bool serial_mapped() const { return serial_dev_ != nullptr; }
+    [[nodiscard]] bool serial_mapped() const { return devices_.serial != nullptr; }
     // Drive selected external VIA input pins without changing pins owned by other devices.
     bool set_parallel_input_bits(bool port_a, uint8_t mask, uint8_t value);
     [[nodiscard]] SerialSnapshot serial_snapshot() const;
@@ -296,6 +297,10 @@ public:
 
 private:
     void rebuild(std::string reason);
+    // Takes ownership of a freshly built machine's simulator and devices,
+    // and returns its build diagnostics.
+    std::vector<std::string> adopt(app::Machine machine);
+    [[nodiscard]] app::MachineOptions machine_options();
     void on_serial_tx(uint8_t value, bool channel_b = false);
     void bind_serial_b();
     void record_trace(uint16_t pc, std::string instruction, CpuTickResult result);
@@ -304,13 +309,9 @@ private:
     bool check_watchpoints(RunResult& result);
 
     CpuMode mode_;
-    std::optional<cli::LoadedImage> image_;
-    std::optional<cli::HardwareConfig> hw_cfg_;
-    std::shared_ptr<devices::MapperState> mapper_state_;
-    devices::XR88C92* serial_dev_{nullptr};
-    devices::W65C22* parallel_dev_{nullptr};
-    devices::Vdc8568* vdc_dev_{nullptr};
-    devices::CompactFlash* cf_dev_{nullptr};
+    std::optional<app::LoadedImage> image_;
+    std::optional<app::HardwareConfig> hw_cfg_;
+    app::DeviceHandles devices_;
     std::optional<microlind::logic::BoardLogicDevices> logic_devices_;
     std::string logic_error_;
     Simulator sim_;

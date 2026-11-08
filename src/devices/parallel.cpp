@@ -151,6 +151,7 @@ void W65C22::write8(uint16_t offset, uint8_t value) {
         timer1_latch_ = static_cast<uint16_t>((static_cast<uint16_t>(value) << 8) | (timer1_latch_ & 0x00FF));
         timer1_counter_ = timer1_latch_;
         timer1_running_ = true;
+        timer1_reload_pending_ = false;
         if ((acr_ & 0x80) != 0) {
             timer1_pb7_level_ = false;
         }
@@ -233,6 +234,12 @@ void W65C22::tick_timer(uint32_t cycles, uint16_t& counter, uint16_t latch, uint
     if (!running) return;
 
     uint32_t remaining = cycles;
+    if (flag == IfrTimer1 && timer1_reload_pending_) {
+        if (remaining == 0) return;
+        --remaining; // The FFFF cycle between timeout and reload.
+        counter = latch;
+        timer1_reload_pending_ = false;
+    }
     while (running && remaining > 0) {
         if (remaining <= counter) {
             counter = static_cast<uint16_t>(counter - remaining);
@@ -246,6 +253,12 @@ void W65C22::tick_timer(uint32_t cycles, uint16_t& counter, uint16_t latch, uint
         }
         record_pb7_transition(previous_pb7);
         if (continuous) {
+            if (remaining == 0) {
+                counter = 0xFFFF;
+                timer1_reload_pending_ = true;
+                return;
+            }
+            --remaining; // The FFFF cycle between timeout and reload.
             counter = latch;
         } else {
             counter = 0xFFFF;

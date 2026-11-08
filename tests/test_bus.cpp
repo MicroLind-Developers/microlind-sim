@@ -70,9 +70,11 @@ TEST(BusPhaseTest, SimulatorExpandsInstructionCyclesIntoFourBusPhases) {
         EXPECT_TRUE(probe->phases[i].memory_enable);
         EXPECT_TRUE(probe->phases[i].rw);
         EXPECT_EQ(probe->phases[i].address, 0x0100);
-        EXPECT_EQ(probe->phases[i].data, 0x12);
         EXPECT_EQ(probe->phases[i].cycle_kind, microlind::BusCycleKind::OpcodeFetch);
     }
+    // Read data is valid from late E high (Q low, E high) on.
+    EXPECT_EQ(probe->phases[2].data, 0x12);
+    EXPECT_EQ(probe->phases[3].data, 0x12);
     if (probe->phases.size() > 4) {
         EXPECT_FALSE(probe->phases[4].memory_enable);
         EXPECT_EQ(probe->phases[4].address, sim.cpu().regs().pc);

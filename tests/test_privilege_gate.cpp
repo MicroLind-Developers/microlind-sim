@@ -2,6 +2,7 @@
 #include "microlind/bus.hpp"
 #include "microlind/simulator.hpp"
 #include "microlind/devices/memory.hpp"
+#include "microlind/devices/privilege_gate.hpp"
 #include <array>
 
 namespace {
@@ -15,26 +16,33 @@ public:
     unsigned reads{}, writes{};
 };
 
+devices::PrivilegeGate& install_gate(Bus& bus) {
+    auto gate = std::make_unique<devices::PrivilegeGate>();
+    auto& ref = *gate;
+    bus.set_policy(std::move(gate));
+    return ref;
+}
+
 TEST(PrivilegeGate, OnlyQualifiedSwiNmiResetVectorsUnlock) {
     Bus bus;
-    bus.enable_privilege_gate(true);
+    auto& gate = install_gate(bus);
     for (uint16_t address : {0xFFF0,0xFFF1,0xFFF2,0xFFF3,0xFFF4,0xFFF5,0xFFF6,0xFFF7,0xFFF8,0xFFF9}) {
         bus.read8(address, BusCycleKind::VectorRead);
-        EXPECT_FALSE(bus.privileged());
+        EXPECT_FALSE(gate.privileged());
     }
     for (uint16_t address : {0xFFFA,0xFFFB,0xFFFC,0xFFFD,0xFFFE,0xFFFF}) {
-        bus.read8(address); EXPECT_FALSE(bus.privileged());
-        bus.peek8(address); EXPECT_FALSE(bus.privileged());
+        bus.read8(address); EXPECT_FALSE(gate.privileged());
+        bus.peek8(address); EXPECT_FALSE(gate.privileged());
         BusSignals unqualified;
         unqualified.memory_enable = true; unqualified.rw = true;
         unqualified.address = address; unqualified.cycle_kind = BusCycleKind::VectorRead;
-        bus.tick_bus_cycle(unqualified); EXPECT_FALSE(bus.privileged()); // BA=1
-        bus.read8(address, BusCycleKind::VectorRead); EXPECT_TRUE(bus.privileged());
+        bus.tick_bus_cycle(unqualified); EXPECT_FALSE(gate.privileged()); // BA=1
+        bus.read8(address, BusCycleKind::VectorRead); EXPECT_TRUE(gate.privileged());
         EXPECT_EQ(bus.read8(0xF405) & 0x80, 0x80);
-        bus.write8(0xF405, 0xA5); EXPECT_FALSE(bus.privileged());
+        bus.write8(0xF405, 0xA5); EXPECT_FALSE(gate.privileged());
         EXPECT_EQ(bus.read8(0xF405) & 0x80, 0);
     }
-    bus.read8(0x00FA, BusCycleKind::VectorRead); EXPECT_FALSE(bus.privileged());
+    bus.read8(0x00FA, BusCycleKind::VectorRead); EXPECT_FALSE(gate.privileged());
 }
 
 TEST(PrivilegeGate, EveryIoWriteIsDeniedButReadsAndRamKeepTheirEffects) {
@@ -42,7 +50,7 @@ TEST(PrivilegeGate, EveryIoWriteIsDeniedButReadsAndRamKeepTheirEffects) {
     auto probe = std::make_unique<Probe>(); auto* io = probe.get();
     ASSERT_FALSE(bus.map_device(0xF400, 0xF7FF, std::move(probe)));
     ASSERT_FALSE(bus.map_device(0, 0xDFFF, std::make_unique<devices::Memory>(0xE000, true)));
-    bus.enable_privilege_gate(true);
+    auto& gate = install_gate(bus);
     for (unsigned address = 0xF400; address <= 0xF7FF; ++address) {
         bus.write8(address, 0x5A); bus.read8(address);
     }
@@ -54,24 +62,33 @@ TEST(PrivilegeGate, EveryIoWriteIsDeniedButReadsAndRamKeepTheirEffects) {
         if (address != 0xF405) bus.write8(address, 0x5A);
     }
     EXPECT_EQ(io->writes, 1023u);
-    bus.write8(0xF405, 0); EXPECT_FALSE(bus.privileged());
+    bus.write8(0xF405, 0); EXPECT_FALSE(gate.privileged());
 }
 
-TEST(PrivilegeGate, DeferredWritesCommitInOrderInBothPhaseModes) {
+// Bus cycles that carry their own access (the CPU's micro-op engine) apply
+// the gate in cycle order.
+TEST(PrivilegeGate, BusCycleWritesCommitInOrderInBothPhaseModes) {
+    auto cycle = [](uint16_t address, bool write, uint8_t data, BusCycleKind kind) {
+        BusSignals s; s.memory_enable = true; s.rw = !write; s.address = address; s.data = data;
+        s.cycle_kind = kind; s.ba = false; s.bs = kind == BusCycleKind::VectorRead;
+        s.apply_read = !write; s.apply_write = write; s.log_access = true;
+        return s;
+    };
     for (bool detailed : {false, true}) {
         Bus bus; auto probe = std::make_unique<Probe>(); auto* io = probe.get();
         ASSERT_FALSE(bus.map_device(0xF400, 0xF7FF, std::move(probe)));
-        bus.enable_privilege_gate(true); bus.set_detailed_bus_phases(detailed);
-        bus.begin_deferred_bus_cycles();
-        bus.read8(0xFFFA, BusCycleKind::VectorRead);
-        bus.write8(0xF400, 7); bus.write8(0xF405, 0); bus.write8(0xF400, 9);
-        EXPECT_FALSE(bus.privileged()); EXPECT_EQ(io->writes, 0u);
-        for (auto cycle : bus.take_deferred_bus_cycles()) bus.tick_bus_cycle(cycle);
-        EXPECT_FALSE(bus.privileged()); EXPECT_EQ(io->bytes[0], 7); EXPECT_EQ(io->writes, 1u);
+        auto& gate = install_gate(bus); bus.set_detailed_bus_phases(detailed);
+        for (const BusSignals& c : {cycle(0xFFFA, false, 0xFF, BusCycleKind::VectorRead),
+                                     cycle(0xF400, true, 7, BusCycleKind::OperandWrite),
+                                     cycle(0xF405, true, 0, BusCycleKind::OperandWrite),
+                                     cycle(0xF400, true, 9, BusCycleKind::OperandWrite)}) {
+            bus.tick_bus_cycle(c);
+        }
+        EXPECT_FALSE(gate.privileged()); EXPECT_EQ(io->bytes[0], 7); EXPECT_EQ(io->writes, 1u);
         BusSignals vector; vector.memory_enable = true; vector.rw = true;
         vector.ba = false; vector.bs = true; vector.address = 0xFFFC;
         vector.cycle_kind = BusCycleKind::VectorRead;
-        bus.tick_bus_cycle(vector); EXPECT_TRUE(bus.privileged());
+        bus.tick_bus_cycle(vector); EXPECT_TRUE(gate.privileged());
         BusSignals status; status.memory_enable = true; status.rw = true;
         status.address = 0xF405; status.apply_read = true;
         bus.tick_bus_cycle(status); EXPECT_EQ(bus.last_signals().data & 0x80, 0x80);
@@ -87,14 +104,14 @@ TEST(PrivilegeGate, NativeSwiAndRtiAgreeForInstructionAndMicrocycleExecution) {
         ram->load(0xE000, {0xB7,0xF4,5,0x3B});
         ram->load(0xFFFA, {0xE0,0}); ram->load(0xFFFE, {1,0});
         ASSERT_FALSE(sim.map_device(0,0xFFFF,std::move(ram)));
-        sim.bus().enable_privilege_gate(true); sim.reset_from_vector();
-        EXPECT_TRUE(sim.bus().privileged());
+        auto& gate = install_gate(sim.bus()); sim.reset_from_vector();
+        EXPECT_TRUE(gate.privileged());
         sim.bus().write8(0xF405,0);
         for (unsigned steps=0; sim.cpu().regs().pc != 0x10A && steps<300; ++steps) {
             if (micro) sim.tick_microcycle(); else sim.tick();
         }
         EXPECT_EQ(sim.cpu().regs().pc,0x10A); EXPECT_EQ(sim.cpu().regs().s,0x3000);
-        EXPECT_EQ(sim.cpu().regs().a,1); EXPECT_FALSE(sim.bus().privileged());
+        EXPECT_EQ(sim.cpu().regs().a,1); EXPECT_FALSE(gate.privileged());
     }
 }
 } // namespace
@@ -143,7 +160,7 @@ TEST(MlosSerial, InteractiveAndLogSinksAreIndependent) {
 TEST(MlosConfig, ClockAndSecondControllerAreExplicitAndValidated) {
     const auto path=std::filesystem::temp_directory_path()/"mlos-hardware-config-test.cfg";
     {std::ofstream f(path);f<<"[CPU]\nCLOCK_HZ=3000000\n[CF]\nIO_START_ADDRESS=0xF418\nIO_END_ADDRESS=0xF41F\nSECTORS=128\n[CF2]\nIO_START_ADDRESS=0xF640\nIO_END_ADDRESS=0xF647\nSECTORS=256\n";}
-    std::string error;auto cfg=microlind::cli::load_hardware_config(path,error);
+    std::string error;auto cfg=microlind::app::load_hardware_config(path,error);
     ASSERT_TRUE(cfg.has_value())<<error;EXPECT_EQ(cfg->cpu_hz,3000000u);
     EXPECT_EQ(cfg->cf.sectors,128u);EXPECT_EQ(cfg->cf2.sectors,256u);
     auto image1=path;image1.replace_extension("first.img");
@@ -151,12 +168,13 @@ TEST(MlosConfig, ClockAndSecondControllerAreExplicitAndValidated) {
     {std::ofstream f(image1,std::ios::binary);f.seekp(128*512-1);f.put(0);}
     {std::ofstream f(image2,std::ios::binary);f.seekp(256*512-1);f.put(0);}
     cfg->cf.image_path=image1;cfg->cf2.image_path=image2;
-    microlind::devices::CompactFlash *first=nullptr,*second=nullptr;
-    auto sim=microlind::cli::build_sim(microlind::CpuMode::HD6309,nullptr,&*cfg,nullptr,nullptr,nullptr,&first,nullptr,nullptr,nullptr,&second);
+    auto machine=microlind::app::build_machine(microlind::CpuMode::HD6309,nullptr,&*cfg);
+    auto& sim=machine.sim;
+    microlind::devices::CompactFlash *first=machine.devices.cf,*second=machine.devices.cf2;
     EXPECT_EQ(sim.clock().frequency_hz(),3000000u);ASSERT_NE(first,nullptr);ASSERT_NE(second,nullptr);
     EXPECT_NE(first,second);EXPECT_EQ(first->sector_count(),128u);EXPECT_EQ(second->sector_count(),256u);
     {std::ofstream f(path);f<<"[CPU]\nCLOCK_HZ=0\n";}
-    EXPECT_FALSE(microlind::cli::load_hardware_config(path,error));
+    EXPECT_FALSE(microlind::app::load_hardware_config(path,error));
     std::filesystem::remove(path);
     std::filesystem::remove(image1);std::filesystem::remove(image2);
 }

@@ -2,6 +2,7 @@
 
 #include "microlind/bus.hpp"
 #include "cpu_detail.hpp"
+#include "cpu_timing.hpp"
 
 namespace microlind {
 
@@ -182,7 +183,7 @@ bool Cpu::start_micro_op(Bus& bus, uint8_t opcode) {
     case 0x2F:
         kind = MicroOpKind::Branch;
         branch_taken = branch_condition(opcode, regs_);
-        total_cycles = branch_taken ? 3 : 2;
+        total_cycles = 3; // Taken or not.
         break;
     case 0x8D:
         kind = MicroOpKind::Bsr;
@@ -729,6 +730,27 @@ bool Cpu::start_micro_op(Bus& bus, uint8_t opcode) {
                 opcode = next;
                 break;
             }
+            // MULD has the W ALU layout: two opcode fetches, then a word operand.
+            if (next == 0x8F || next == 0x9F || next == 0xBF) {
+                kind = next == 0x8F ? MicroOpKind::WAluImmediate
+                    : next == 0x9F ? MicroOpKind::WAluDirect
+                                   : MicroOpKind::WAluExtended;
+                total_cycles = next == 0x8F ? 28 : next == 0x9F ? 30 : 31;
+                prefix = opcode;
+                opcode = next;
+                break;
+            }
+            if (next == 0xAF) {
+                direct_offset = bus.peek8(static_cast<uint16_t>(regs_.pc + 2));
+                if (const auto cycle_add = indexed_cycle_add_for_micro_op(direct_offset, regs_, mode_)) {
+                    kind = MicroOpKind::IndexedWAlu;
+                    total_cycles = 31 + *cycle_add;
+                    indexed_indirect = (direct_offset & 0x80) != 0 && (direct_offset & 0x10) != 0;
+                    prefix = opcode;
+                    opcode = next;
+                    break;
+                }
+            }
             if (is_divd_opcode(next)) {
                 switch (next) {
                 case 0x8D:
@@ -961,6 +983,10 @@ bool Cpu::start_micro_op(Bus& bus, uint8_t opcode) {
         }
         return false;
     }
+    // A case that matched the opcode but not its postbyte leaves no kind.
+    if (kind == MicroOpKind::None) {
+        return false;
+    }
 
     const Instruction& inst = prefix == 0x10
         ? instructions10_[opcode]
@@ -969,6 +995,18 @@ bool Cpu::start_micro_op(Bus& bus, uint8_t opcode) {
             : instructions0_[opcode];
     if (mode_ == CpuMode::MC6809 && inst.hd6309_only) {
         return false;
+    }
+    // Micro-op step layouts encode emulation timing. Native mode runs the
+    // same layout and drops the earliest dead (internal) cycles; every bus
+    // read and write stays in place. docs/hd6309ref.txt gives only totals.
+    int32_t native_skip = 0;
+    if (is_native_hd6309(regs_, mode_)) {
+        if (const auto native = cpu_timing::native_cycles(prefix, opcode); native && *native != total_cycles) {
+            if (*native > total_cycles) {
+                return false;
+            }
+            native_skip = total_cycles - *native;
+        }
     }
 
     last_pc_ = regs_.pc;
@@ -990,7 +1028,69 @@ bool Cpu::start_micro_op(Bus& bus, uint8_t opcode) {
         target,
         width,
     };
+    micro_op_.skip_internal = native_skip;
+    micro_op_.skipped = native_skip;
     return true;
+}
+
+// Everything start_micro_op rejects: an invalid opcode, or a valid opcode
+// with an invalid postbyte. The instruction bytes up to and including the
+// bad byte are fetched. The HD6309 then takes the illegal-instruction trap
+// (MD bit 6); the MC6809 just continues.
+//   data:   instruction bytes fetched (the first opcode_bytes are opcode fetches)
+//   data32: 1 if the instruction traps
+void Cpu::start_illegal_micro_op(Bus& bus) {
+    uint8_t prefix = 0x00;
+    uint8_t opcode = bus.peek8(regs_.pc);
+    uint8_t opcode_bytes = 1;
+    if (opcode == 0x10 || opcode == 0x11) {
+        prefix = opcode;
+        opcode = bus.peek8(static_cast<uint16_t>(regs_.pc + 1));
+        opcode_bytes = 2;
+    }
+    uint8_t fetched = opcode_bytes;
+    if (opcode_valid(prefix, opcode)) {
+        if (prefix == 0x11 && is_bit_transfer_opcode(opcode)) {
+            fetched += 2; // postbyte, direct address
+        } else if (prefix == 0x00 && is_immediate_memory_indexed_opcode(opcode)) {
+            fetched += 2; // AIM/OIM/EIM/TIM: immediate, then postbyte
+        } else {
+            fetched += 1; // indexed or TFM postbyte
+        }
+    }
+    last_pc_ = regs_.pc;
+    last_prefix_ = prefix;
+    last_opcode_ = opcode;
+    micro_op_ = MicroOpState{};
+    micro_op_.kind = MicroOpKind::Illegal;
+    micro_op_.start_pc = regs_.pc;
+    micro_op_.prefix = opcode_bytes;
+    micro_op_.opcode = opcode;
+    micro_op_.data = fetched;
+    micro_op_.data32 = mode_ == CpuMode::HD6309 ? 1u : 0u;
+    micro_op_.total_cycles = fetched;
+}
+
+// HD6309 error trap (illegal instruction or divide by zero): the current
+// micro-op hands over to a Trap micro-op that stacks the entire register
+// frame and jumps through $FFF0 (A Memo on the Secret Features of 6309,
+// section 4; docs/hd6309ref.txt "Error Trapping"). Called from
+// apply_micro_step while finishing the step that detected the error.
+// Cycles after detection: the frame, the vector and the same dead cycles as
+// SWI (18 emulation / 20 native); the docs give no trap timing.
+void Cpu::begin_trap(uint8_t md_flag) {
+    regs_.md |= md_flag;
+    regs_.cc |= CC_E;
+    const int32_t dropped = micro_op_.skipped - micro_op_.skip_internal;
+    MicroOpState trap{};
+    trap.kind = MicroOpKind::Trap;
+    trap.start_pc = micro_op_.start_pc;
+    trap.prefix = micro_op_.prefix;
+    trap.opcode = micro_op_.opcode;
+    trap.prior_cycles = micro_op_.prior_cycles + micro_op_.step + 1 - dropped;
+    trap.step = -1; // complete_microcycle advances it to 0
+    trap.total_cycles = native_hd6309_frame(regs_, mode_) ? 20 : 18;
+    micro_op_ = trap;
 }
 
 bool Cpu::start_interrupt_micro_op(uint8_t interrupt_source, bool stack_frame) {
@@ -1023,23 +1123,62 @@ bool Cpu::start_interrupt_micro_op(uint8_t interrupt_source, bool stack_frame) {
 }
 
 CpuMicrocycleStatus Cpu::micro_op_status(bool instruction_started, bool instruction_complete) const {
-    const std::size_t completed_cycles = instruction_complete
-        ? static_cast<std::size_t>(micro_op_.total_cycles)
-        : static_cast<std::size_t>(micro_op_.step);
-    const std::size_t total_cycles = static_cast<std::size_t>(micro_op_.total_cycles);
-    const std::size_t pending = total_cycles > completed_cycles
-        ? total_cycles - completed_cycles
-        : 0u;
+    // Bus cycles the instruction takes: its step layout minus the dead
+    // cycles native mode drops.
+    const int32_t cycles = micro_op_.prior_cycles + micro_op_.total_cycles - micro_op_.skipped;
+    const int32_t remaining = micro_op_.total_cycles - micro_op_.step - micro_op_.skip_internal;
+    const std::size_t pending = instruction_complete || remaining <= 0 ? 0u : static_cast<std::size_t>(remaining);
     return CpuMicrocycleStatus{
         instruction_started,
         instruction_complete,
-        CpuTickResult{static_cast<uint32_t>(micro_op_.total_cycles)},
+        CpuTickResult{static_cast<uint32_t>(cycles)},
         pending,
     };
 }
 
+// STE/STF write the register in the operand cycle; the rest of the E/F
+// ALU group reads its operand there.
+BusSignals Cpu::ef_operand_cycle() const {
+    if ((micro_op_.opcode & 0x0F) == 0x07) {
+        const uint8_t value = (micro_op_.opcode & 0x40) != 0 ? regs_.f : regs_.e;
+        return write_cycle(micro_op_.effective_address, value, BusCycleKind::OperandWrite);
+    }
+    return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
+}
+
+// Word operation applied by the W ALU micro-ops: ADDW/SUBW, or MULD (page 11).
+void Cpu::apply_w_word_op(uint16_t operand) {
+    if (micro_op_.prefix == 0x11) {
+        const int32_t prod = static_cast<int32_t>(static_cast<int16_t>(reg_d_value(regs_))) *
+            static_cast<int16_t>(operand);
+        set_reg_q(static_cast<uint32_t>(prod));
+        regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z));
+        if (prod == 0) regs_.cc |= CC_Z;
+        if (prod & 0x80000000) regs_.cc |= CC_N;
+        return;
+    }
+    const bool add = (micro_op_.opcode & 0x0F) == 0x0B;
+    set_reg_w(add ? add16(regs_, reg_w(), operand) : sub16(regs_, reg_w(), operand));
+}
+
 BusSignals Cpu::micro_op_signals() const {
     switch (micro_op_.kind) {
+    case MicroOpKind::Illegal:
+        // micro_op_.prefix holds the number of opcode bytes here.
+        return read_cycle(regs_.pc, micro_op_.step < micro_op_.prefix ? BusCycleKind::OpcodeFetch
+                                                                     : BusCycleKind::OperandRead);
+    case MicroOpKind::Trap: {
+        const int32_t frame = native_hd6309_frame(regs_, mode_) ? 14 : 12;
+        if (micro_op_.step < frame) {
+            return write_cycle(static_cast<uint16_t>(regs_.s - 1),
+                               interrupt_stack_push_byte(regs_, mode_, InterruptSource::Irq,
+                                                         static_cast<uint8_t>(micro_op_.step)),
+                               BusCycleKind::StackWrite);
+        }
+        if (micro_op_.step == frame) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
+        if (micro_op_.step == frame + 1) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
+        return internal_cycle(regs_.pc);
+    }
     case MicroOpKind::Nop:
         return micro_op_.step == 0
             ? read_cycle(regs_.pc, BusCycleKind::OpcodeFetch)
@@ -1079,44 +1218,32 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::DivDImmediate:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
-        if (micro_op_.branch_taken && micro_op_.step == 3) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == 4) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::DivQImmediate:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2 || micro_op_.step == 3) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
-        if (micro_op_.branch_taken && micro_op_.step == 4) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == 5) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::DivDDirect:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         if (micro_op_.step == 3) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
-        if (micro_op_.branch_taken && micro_op_.step == 4) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == 5) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::DivQDirect:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         if (micro_op_.step == 3) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
         if (micro_op_.step == 4) return read_cycle(static_cast<uint16_t>(micro_op_.effective_address + 1), BusCycleKind::OperandRead);
-        if (micro_op_.branch_taken && micro_op_.step == 5) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == 6) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::DivDExtended:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2 || micro_op_.step == 3) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         if (micro_op_.step == 4) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
-        if (micro_op_.branch_taken && micro_op_.step == 5) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == 6) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::DivQExtended:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2 || micro_op_.step == 3) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         if (micro_op_.step == 4) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
         if (micro_op_.step == 5) return read_cycle(static_cast<uint16_t>(micro_op_.effective_address + 1), BusCycleKind::OperandRead);
-        if (micro_op_.branch_taken && micro_op_.step == 6) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == 7) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::Tfm: {
         const int32_t transfer_bus_steps = static_cast<int32_t>(2u * micro_op_.data32);
@@ -1126,13 +1253,9 @@ BusSignals Cpu::micro_op_signals() const {
             const bool read_step = ((micro_op_.step - 3) % 2) == 0;
             const uint8_t src_code = static_cast<uint8_t>(micro_op_.direct_offset >> 4);
             const uint8_t dst_code = static_cast<uint8_t>(micro_op_.direct_offset & 0x0F);
-            if (read_step) {
-                if (const uint16_t* source = tfm_register_pointer(regs_, src_code)) {
-                    return read_cycle(*source, BusCycleKind::OperandRead);
-                }
-            } else if (const uint16_t* destination = tfm_register_pointer(regs_, dst_code)) {
-                return write_cycle(*destination, static_cast<uint8_t>(micro_op_.data & 0xFF), BusCycleKind::OperandWrite);
-            }
+            if (read_step) return read_cycle(tfm_register_value(regs_, src_code), BusCycleKind::OperandRead);
+            return write_cycle(tfm_register_value(regs_, dst_code), static_cast<uint8_t>(micro_op_.data & 0xFF),
+                               BusCycleKind::OperandWrite);
         }
         return internal_cycle(regs_.pc);
     }
@@ -1244,7 +1367,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::EFAluDirect:
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
-        if (micro_op_.step == 3) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
+        if (micro_op_.step == 3) return ef_operand_cycle();
         return internal_cycle(regs_.pc);
     case MicroOpKind::QLoadDirect:
     case MicroOpKind::QStoreDirect: {
@@ -1363,7 +1486,7 @@ BusSignals Cpu::micro_op_signals() const {
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 2) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         if (micro_op_.step == 3) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
-        if (micro_op_.step == 4) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
+        if (micro_op_.step == 4) return ef_operand_cycle();
         return internal_cycle(regs_.pc);
     case MicroOpKind::QLoadExtended:
     case MicroOpKind::QStoreExtended: {
@@ -1441,7 +1564,7 @@ BusSignals Cpu::micro_op_signals() const {
         }
         return internal_cycle(regs_.pc);
     case MicroOpKind::IndexedImmediateMemory: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(3 + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
@@ -1488,7 +1611,7 @@ BusSignals Cpu::micro_op_signals() const {
         }
         return internal_cycle(regs_.pc);
     case MicroOpKind::IndexedMemoryUnary: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint8_t low_opcode = static_cast<uint8_t>(micro_op_.opcode & 0x0F);
@@ -1517,7 +1640,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::IndexedLoad8:
     case MicroOpKind::IndexedAlu8:
     case MicroOpKind::IndexedLoad16: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
@@ -1547,7 +1670,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::IndexedWCmp: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
@@ -1573,7 +1696,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::IndexedEFAlu: {
         const uint8_t post_step = 2;
         const uint8_t extension_start_step = 3;
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
@@ -1587,17 +1710,16 @@ BusSignals Cpu::micro_op_signals() const {
         if (micro_op_.indexed_indirect && micro_op_.step == pointer_step + 1) {
             return read_cycle(static_cast<uint16_t>(micro_op_.effective_address + 1), BusCycleKind::OperandRead);
         }
-        if (micro_op_.step == operand_step) return read_cycle(micro_op_.effective_address, BusCycleKind::OperandRead);
+        if (micro_op_.step == operand_step) return ef_operand_cycle();
         return internal_cycle(regs_.pc);
     }
     case MicroOpKind::IndexedDivD:
     case MicroOpKind::IndexedDivQ: {
         const uint8_t post_step = 2;
         const uint8_t extension_start_step = 3;
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
-        const uint8_t vector_step = static_cast<uint8_t>(operand_step + (micro_op_.kind == MicroOpKind::IndexedDivQ ? 2 : 1));
         if (micro_op_.step == 0 || micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == post_step) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         if (micro_op_.step >= extension_start_step && micro_op_.step < pointer_step) {
@@ -1613,14 +1735,12 @@ BusSignals Cpu::micro_op_signals() const {
         if (micro_op_.kind == MicroOpKind::IndexedDivQ && micro_op_.step == operand_step + 1) {
             return read_cycle(static_cast<uint16_t>(micro_op_.effective_address + 1), BusCycleKind::OperandRead);
         }
-        if (micro_op_.branch_taken && micro_op_.step == vector_step) return read_cycle(0xFFF0, BusCycleKind::VectorRead);
-        if (micro_op_.branch_taken && micro_op_.step == vector_step + 1) return read_cycle(0xFFF1, BusCycleKind::VectorRead);
         return internal_cycle(regs_.pc);
     }
     case MicroOpKind::IndexedQLoad: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
@@ -1646,7 +1766,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::IndexedWordStore: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint16_t value = word_register_value(regs_, micro_op_.prefix, micro_op_.opcode);
@@ -1675,7 +1795,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::IndexedWStore: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint16_t value = reg_w();
@@ -1704,7 +1824,7 @@ BusSignals Cpu::micro_op_signals() const {
     case MicroOpKind::IndexedQStore: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint32_t value = reg_q();
@@ -1732,7 +1852,7 @@ BusSignals Cpu::micro_op_signals() const {
     }
     case MicroOpKind::IndexedStore8:
     case MicroOpKind::IndexedStore16: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint16_t value = reg_d_value(regs_);
@@ -1964,7 +2084,7 @@ BusSignals Cpu::micro_op_signals() const {
         }
         return internal_cycle(regs_.pc);
     case MicroOpKind::JsrIndexed: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         const uint8_t stack_low_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
@@ -1996,7 +2116,7 @@ BusSignals Cpu::micro_op_signals() const {
         if (micro_op_.step == 2) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
         return internal_cycle(regs_.pc);
     case MicroOpKind::JmpIndexed: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
@@ -2012,7 +2132,7 @@ BusSignals Cpu::micro_op_signals() const {
         return internal_cycle(regs_.pc);
     }
     case MicroOpKind::IndexedLea: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         if (micro_op_.step == 0) return read_cycle(regs_.pc, BusCycleKind::OpcodeFetch);
         if (micro_op_.step == 1) return read_cycle(regs_.pc, BusCycleKind::OperandRead);
@@ -2070,7 +2190,7 @@ bool Cpu::prepare_microcycle(Bus& bus, BusSignals& signals, CpuMicrocycleStatus&
         } else {
             const uint8_t opcode = bus.peek8(regs_.pc);
             if (!start_micro_op(bus, opcode)) {
-                return false;
+                start_illegal_micro_op(bus);
             }
             instruction_started = true;
         }
@@ -2086,8 +2206,49 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         return {};
     }
 
+    apply_micro_step(signals);
+    micro_op_.step += 1;
+    // Native mode: fold the earliest dead cycles into the step just done.
+    while (micro_op_.skip_internal > 0 && micro_op_.step < micro_op_.total_cycles) {
+        const BusSignals next = micro_op_signals();
+        if (next.cycle_kind != BusCycleKind::Internal) {
+            break;
+        }
+        apply_micro_step(next);
+        micro_op_.step += 1;
+        micro_op_.skip_internal -= 1;
+    }
+    const bool complete = micro_op_.step >= micro_op_.total_cycles;
+    const CpuMicrocycleStatus status = micro_op_status(false, complete);
+    if (complete) {
+        cycles_executed_ += static_cast<uint64_t>(micro_op_.prior_cycles + micro_op_.total_cycles - micro_op_.skipped);
+        micro_op_ = {};
+    }
+    return status;
+}
+
+// Register and state effects of finishing the current step's bus cycle.
+void Cpu::apply_micro_step(const BusSignals& signals) {
     const int32_t completed_step = micro_op_.step;
     switch (micro_op_.kind) {
+    case MicroOpKind::Illegal:
+        regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
+        if (micro_op_.data32 != 0 && completed_step == micro_op_.data - 1) {
+            begin_trap(0x40); // illegal instruction
+        }
+        break;
+    case MicroOpKind::Trap: {
+        const int32_t frame = native_hd6309_frame(regs_, mode_) ? 14 : 12;
+        if (completed_step < frame) {
+            regs_.s = static_cast<uint16_t>(regs_.s - 1);
+            if (completed_step == frame - 1) regs_.cc |= CC_I | CC_F; // as SWI
+        } else if (completed_step == frame) {
+            micro_op_.effective_address = static_cast<uint16_t>(signals.data << 8);
+        } else if (completed_step == frame + 1) {
+            regs_.pc = static_cast<uint16_t>(micro_op_.effective_address | signals.data);
+        }
+        break;
+    }
     case MicroOpKind::Nop:
         if (completed_step == 0) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
@@ -2176,8 +2337,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         if (completed_step == 0 || completed_step == 1) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 2) {
-            apply_register_alu(*this, regs_, micro_op_.opcode, signals.data);
+            // PC moves past the postbyte first: ANDR D,PC uses the next address.
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
+            apply_register_alu(*this, regs_, micro_op_.opcode, signals.data);
         }
         break;
     case MicroOpKind::BitTransfer:
@@ -2208,16 +2370,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == 2) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
             if (signals.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divd_result(regs_, signals.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == 3) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == 4) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     case MicroOpKind::DivQImmediate:
@@ -2230,16 +2386,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
             if (micro_op_.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divq_result(regs_, micro_op_.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == 4) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == 5) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     case MicroOpKind::DivDDirect:
@@ -2250,16 +2400,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 3) {
             if (signals.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divd_result(regs_, signals.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == 4) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == 5) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     case MicroOpKind::DivQDirect:
@@ -2273,16 +2417,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == 4) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             if (micro_op_.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divq_result(regs_, micro_op_.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == 5) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == 6) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     case MicroOpKind::DivDExtended:
@@ -2296,16 +2434,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 4) {
             if (signals.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divd_result(regs_, signals.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == 5) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == 6) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     case MicroOpKind::DivQExtended:
@@ -2322,16 +2454,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == 5) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             if (micro_op_.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divq_result(regs_, micro_op_.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == 6) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == 7) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     case MicroOpKind::Tfm:
@@ -2346,13 +2472,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             const uint8_t dst_code = static_cast<uint8_t>(micro_op_.direct_offset & 0x0F);
             if (read_step) {
                 micro_op_.data = signals.data;
-                if (uint16_t* source = tfm_register_pointer(regs_, src_code)) {
-                    *source = static_cast<uint16_t>(*source + tfm_source_delta(micro_op_.opcode));
-                }
+                tfm_register_add(regs_, src_code, tfm_source_delta(micro_op_.opcode));
             } else {
-                if (uint16_t* destination = tfm_register_pointer(regs_, dst_code)) {
-                    *destination = static_cast<uint16_t>(*destination + tfm_destination_delta(micro_op_.opcode));
-                }
+                tfm_register_add(regs_, dst_code, tfm_destination_delta(micro_op_.opcode));
                 set_reg_w(static_cast<uint16_t>(reg_w() - 1));
             }
         }
@@ -2459,10 +2581,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (micro_op_.width == MicroOpWidth::Byte && completed_step == 1) {
             if (micro_op_.target == MicroOpTarget::A) {
                 regs_.a = signals.data;
-                set_flags_nz8(regs_.a);
+                set_flags_nz8_v0(regs_.a);
             } else if (micro_op_.target == MicroOpTarget::B) {
                 regs_.b = signals.data;
-                set_flags_nz8(regs_.b);
+                set_flags_nz8_v0(regs_.b);
             }
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (micro_op_.width == MicroOpWidth::Word) {
@@ -2473,7 +2595,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
                 if (micro_op_.target == MicroOpTarget::D) {
                     regs_.a = static_cast<uint8_t>((micro_op_.data >> 8) & 0xFF);
                     regs_.b = static_cast<uint8_t>(micro_op_.data & 0xFF);
-                    set_flags_nz16(micro_op_.data);
+                    set_flags_nz16_v0(micro_op_.data);
                 }
             }
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
@@ -2482,7 +2604,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
             if (completed_step == static_cast<int32_t>(micro_op_.width) && micro_op_.target == MicroOpTarget::Q) {
                 set_reg_q(micro_op_.data32);
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
                 if (micro_op_.data32 == 0) regs_.cc |= CC_Z;
                 if (micro_op_.data32 & 0x80000000u) regs_.cc |= CC_N;
             }
@@ -2562,7 +2684,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == low_step) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             set_word_register(regs_, micro_op_.prefix, micro_op_.opcode, micro_op_.data);
-            set_flags_nz16(micro_op_.data);
+            set_flags_nz16_v0(micro_op_.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         }
         break;
@@ -2579,11 +2701,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             if (micro_op_.kind == MicroOpKind::WLoadImmediate) {
                 set_reg_w(micro_op_.data);
-                set_flags_nz16(micro_op_.data);
+                set_flags_nz16_v0(micro_op_.data);
             } else if (micro_op_.kind == MicroOpKind::WAluImmediate) {
-                const uint16_t result =
-                    micro_op_.opcode == 0x8B ? add16(regs_, reg_w(), micro_op_.data) : sub16(regs_, reg_w(), micro_op_.data);
-                set_reg_w(result);
+                apply_w_word_op(micro_op_.data);
             } else {
                 sub16(regs_, reg_w(), micro_op_.data);
             }
@@ -2672,16 +2792,14 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (completed_step == low_step) {
             if (micro_op_.kind == MicroOpKind::WStoreDirect) {
-                set_flags_nz16(reg_w());
+                set_flags_nz16_v0(reg_w());
             } else {
                 micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
                 if (micro_op_.kind == MicroOpKind::WLoadDirect) {
                     set_reg_w(micro_op_.data);
-                    set_flags_nz16(micro_op_.data);
+                    set_flags_nz16_v0(micro_op_.data);
                 } else if (micro_op_.kind == MicroOpKind::WAluDirect) {
-                    const uint16_t result =
-                        micro_op_.opcode == 0x9B ? add16(regs_, reg_w(), micro_op_.data) : sub16(regs_, reg_w(), micro_op_.data);
-                    set_reg_w(result);
+                    apply_w_word_op(micro_op_.data);
                 } else {
                     sub16(regs_, reg_w(), micro_op_.data);
                 }
@@ -2717,7 +2835,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             if (completed_step == data_step + 3) {
                 const uint32_t value = micro_op_.kind == MicroOpKind::QLoadDirect ? micro_op_.data32 : reg_q();
                 if (micro_op_.kind == MicroOpKind::QLoadDirect) set_reg_q(value);
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
                 if (value == 0) regs_.cc |= CC_Z;
                 if (value & 0x80000000u) regs_.cc |= CC_N;
             }
@@ -2742,9 +2860,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             if (micro_op_.kind == MicroOpKind::WordLoadDirect) {
                 micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
                 set_word_register(regs_, micro_op_.prefix, micro_op_.opcode, micro_op_.data);
-                set_flags_nz16(micro_op_.data);
+                set_flags_nz16_v0(micro_op_.data);
             } else {
-                set_flags_nz16(word_register_value(regs_, micro_op_.prefix, micro_op_.opcode));
+                set_flags_nz16_v0(word_register_value(regs_, micro_op_.prefix, micro_op_.opcode));
             }
         }
         break;
@@ -2761,16 +2879,16 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
                 micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             } else if (micro_op_.target == MicroOpTarget::A) {
                 regs_.a = signals.data;
-                set_flags_nz8(regs_.a);
+                set_flags_nz8_v0(regs_.a);
             } else {
                 regs_.b = signals.data;
-                set_flags_nz8(regs_.b);
+                set_flags_nz8_v0(regs_.b);
             }
         } else if (completed_step == 3 && micro_op_.width == MicroOpWidth::Word) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.a = static_cast<uint8_t>((micro_op_.data >> 8) & 0xFF);
             regs_.b = static_cast<uint8_t>(micro_op_.data & 0xFF);
-            set_flags_nz16(micro_op_.data);
+            set_flags_nz16_v0(micro_op_.data);
         }
         break;
     case MicroOpKind::LoadExtended:
@@ -2793,10 +2911,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
                 micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             } else if (micro_op_.target == MicroOpTarget::A) {
                 regs_.a = signals.data;
-                set_flags_nz8(regs_.a);
+                set_flags_nz8_v0(regs_.a);
             } else {
                 regs_.b = signals.data;
-                set_flags_nz8(regs_.b);
+                set_flags_nz8_v0(regs_.b);
             }
         } else if (completed_step == 4) {
             if (micro_op_.kind == MicroOpKind::Alu16Extended) {
@@ -2806,7 +2924,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
                 micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
                 regs_.a = static_cast<uint8_t>((micro_op_.data >> 8) & 0xFF);
                 regs_.b = static_cast<uint8_t>(micro_op_.data & 0xFF);
-                set_flags_nz16(micro_op_.data);
+                set_flags_nz16_v0(micro_op_.data);
             }
         }
         break;
@@ -2875,16 +2993,14 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (completed_step == low_data_step) {
             if (micro_op_.kind == MicroOpKind::WStoreExtended) {
-                set_flags_nz16(reg_w());
+                set_flags_nz16_v0(reg_w());
             } else {
                 micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
                 if (micro_op_.kind == MicroOpKind::WLoadExtended) {
                     set_reg_w(micro_op_.data);
-                    set_flags_nz16(micro_op_.data);
+                    set_flags_nz16_v0(micro_op_.data);
                 } else if (micro_op_.kind == MicroOpKind::WAluExtended) {
-                    const uint16_t result =
-                        micro_op_.opcode == 0xBB ? add16(regs_, reg_w(), micro_op_.data) : sub16(regs_, reg_w(), micro_op_.data);
-                    set_reg_w(result);
+                    apply_w_word_op(micro_op_.data);
                 } else {
                     sub16(regs_, reg_w(), micro_op_.data);
                 }
@@ -2925,7 +3041,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             if (completed_step == data_step + 3) {
                 const uint32_t value = micro_op_.kind == MicroOpKind::QLoadExtended ? micro_op_.data32 : reg_q();
                 if (micro_op_.kind == MicroOpKind::QLoadExtended) set_reg_q(value);
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
                 if (value == 0) regs_.cc |= CC_Z;
                 if (value & 0x80000000u) regs_.cc |= CC_N;
             }
@@ -2953,9 +3069,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             if (micro_op_.kind == MicroOpKind::WordLoadExtended) {
                 micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
                 set_word_register(regs_, micro_op_.prefix, micro_op_.opcode, micro_op_.data);
-                set_flags_nz16(micro_op_.data);
+                set_flags_nz16_v0(micro_op_.data);
             } else {
-                set_flags_nz16(word_register_value(regs_, micro_op_.prefix, micro_op_.opcode));
+                set_flags_nz16_v0(word_register_value(regs_, micro_op_.prefix, micro_op_.opcode));
             }
         }
         break;
@@ -2974,7 +3090,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             const uint8_t mask = static_cast<uint8_t>(micro_op_.data32 & 0xFF);
             const uint8_t result = apply_immediate_memory_value(micro_op_.opcode, signals.data, mask);
             micro_op_.data = result;
-            set_flags_nz8(result);
+            set_flags_nz8_v0(result);
             regs_.cc &= static_cast<uint8_t>(~CC_V);
         }
         break;
@@ -2994,12 +3110,12 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             const uint8_t mask = static_cast<uint8_t>(micro_op_.data32 & 0xFF);
             const uint8_t result = apply_immediate_memory_value(micro_op_.opcode, signals.data, mask);
             micro_op_.data = result;
-            set_flags_nz8(result);
+            set_flags_nz8_v0(result);
             regs_.cc &= static_cast<uint8_t>(~CC_V);
         }
         break;
     case MicroOpKind::IndexedImmediateMemory: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(3 + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (completed_step == 0) {
@@ -3010,20 +3126,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == 2) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == 3) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == 3) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == 4) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3033,7 +3149,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             const uint8_t mask = static_cast<uint8_t>(micro_op_.data32 & 0xFF);
             const uint8_t result = apply_immediate_memory_value(micro_op_.opcode, signals.data, mask);
             micro_op_.data = result;
-            set_flags_nz8(result);
+            set_flags_nz8_v0(result);
             regs_.cc &= static_cast<uint8_t>(~CC_V);
         }
         break;
@@ -3082,7 +3198,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::IndexedStore16:
     case MicroOpKind::IndexedAlu8:
     case MicroOpKind::IndexedMemoryUnary: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint8_t low_opcode = static_cast<uint8_t>(micro_op_.opcode & 0x0F);
@@ -3091,20 +3207,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == 1) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == 2) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == 2) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == 3) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3124,10 +3240,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == operand_step && micro_op_.kind == MicroOpKind::IndexedLoad8) {
             if (micro_op_.opcode == 0xA6) {
                 regs_.a = signals.data;
-                set_flags_nz8(regs_.a);
+                set_flags_nz8_v0(regs_.a);
             } else {
                 regs_.b = signals.data;
-                set_flags_nz8(regs_.b);
+                set_flags_nz8_v0(regs_.b);
             }
         } else if (completed_step == operand_step && micro_op_.kind == MicroOpKind::IndexedLoad16) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
@@ -3135,12 +3251,12 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.a = hi(micro_op_.data);
             regs_.b = lo(micro_op_.data);
-            set_flags_nz16(micro_op_.data);
+            set_flags_nz16_v0(micro_op_.data);
         } else if (completed_step == operand_step && micro_op_.kind == MicroOpKind::IndexedStore8) {
             const uint8_t value = micro_op_.opcode == 0xE7 ? regs_.b : regs_.a;
-            set_flags_nz8(value);
+            set_flags_nz8_v0(value);
         } else if (completed_step == operand_step + 1 && micro_op_.kind == MicroOpKind::IndexedStore16) {
-            set_flags_nz16(reg_d_value(regs_));
+            set_flags_nz16_v0(reg_d_value(regs_));
         }
         break;
     }
@@ -3154,7 +3270,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::IndexedWCmp: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (completed_step == 0 || (micro_op_.prefix != 0x00 && completed_step == 1)) {
@@ -3162,20 +3278,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == post_step) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == extension_start_step) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == extension_start_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == extension_start_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3193,14 +3309,12 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
                 apply_hd6309_d_alu(regs_, micro_op_.opcode, micro_op_.data);
             } else if (micro_op_.kind == MicroOpKind::IndexedWordLoad) {
                 set_word_register(regs_, micro_op_.prefix, micro_op_.opcode, micro_op_.data);
-                set_flags_nz16(micro_op_.data);
+                set_flags_nz16_v0(micro_op_.data);
             } else if (micro_op_.kind == MicroOpKind::IndexedWLoad) {
                 set_reg_w(micro_op_.data);
-                set_flags_nz16(micro_op_.data);
+                set_flags_nz16_v0(micro_op_.data);
             } else if (micro_op_.kind == MicroOpKind::IndexedWAlu) {
-                const uint16_t result =
-                    micro_op_.opcode == 0xAB ? add16(regs_, reg_w(), micro_op_.data) : sub16(regs_, reg_w(), micro_op_.data);
-                set_reg_w(result);
+                apply_w_word_op(micro_op_.data);
             } else if (micro_op_.kind == MicroOpKind::IndexedWCmp) {
                 sub16(regs_, reg_w(), micro_op_.data);
             } else {
@@ -3212,7 +3326,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::IndexedEFAlu: {
         const uint8_t post_step = 2;
         const uint8_t extension_start_step = 3;
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (completed_step == 0 || completed_step == 1) {
@@ -3220,20 +3334,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == post_step) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == extension_start_step) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == extension_start_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == extension_start_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3248,29 +3362,28 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::IndexedDivQ: {
         const uint8_t post_step = 2;
         const uint8_t extension_start_step = 3;
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
-        const uint8_t vector_step = static_cast<uint8_t>(operand_step + (micro_op_.kind == MicroOpKind::IndexedDivQ ? 2 : 1));
         if (completed_step == 0 || completed_step == 1) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == post_step) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == extension_start_step) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == extension_start_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == extension_start_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3278,8 +3391,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.effective_address = micro_op_.data;
         } else if (completed_step == operand_step && micro_op_.kind == MicroOpKind::IndexedDivD) {
             if (signals.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divd_result(regs_, signals.data);
             }
@@ -3288,23 +3400,17 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == operand_step + 1 && micro_op_.kind == MicroOpKind::IndexedDivQ) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             if (micro_op_.data == 0) {
-                regs_.md |= 0x80;
-                micro_op_.branch_taken = true;
+                begin_trap(0x80); // divide by zero
             } else {
                 apply_divq_result(regs_, micro_op_.data);
             }
-        } else if (micro_op_.branch_taken && completed_step == vector_step) {
-            micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
-        } else if (micro_op_.branch_taken && completed_step == vector_step + 1) {
-            micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
-            regs_.pc = micro_op_.data;
         }
         break;
     }
     case MicroOpKind::IndexedQLoad: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (completed_step == 0 || (micro_op_.prefix != 0x00 && completed_step == 1)) {
@@ -3312,20 +3418,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == post_step) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == extension_start_step) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == extension_start_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == extension_start_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3335,7 +3441,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data32 = static_cast<uint32_t>((micro_op_.data32 << 8) | signals.data);
             if (completed_step == operand_step + 3) {
                 set_reg_q(micro_op_.data32);
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
                 if (micro_op_.data32 == 0) regs_.cc |= CC_Z;
                 if (micro_op_.data32 & 0x80000000u) regs_.cc |= CC_N;
             }
@@ -3345,7 +3451,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::IndexedWordStore: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (completed_step == 0 || (micro_op_.prefix != 0x00 && completed_step == 1)) {
@@ -3353,27 +3459,27 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == post_step) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == extension_start_step) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == extension_start_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == extension_start_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             micro_op_.effective_address = micro_op_.data;
         } else if (completed_step == operand_step + 1) {
-            set_flags_nz16(word_register_value(regs_, micro_op_.prefix, micro_op_.opcode));
+            set_flags_nz16_v0(word_register_value(regs_, micro_op_.prefix, micro_op_.opcode));
         }
         break;
     }
@@ -3381,7 +3487,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::IndexedQStore: {
         const uint8_t post_step = micro_op_.prefix == 0x00 ? 1 : 2;
         const uint8_t extension_start_step = static_cast<uint8_t>(post_step + 1);
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(extension_start_step + extension_bytes);
         const uint8_t operand_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         const uint8_t operand_bytes = micro_op_.kind == MicroOpKind::IndexedQStore ? 4 : 2;
@@ -3390,20 +3496,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == post_step) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == extension_start_step) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == extension_start_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == extension_start_step + 1) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3412,11 +3518,11 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == operand_step + operand_bytes - 1) {
             if (micro_op_.kind == MicroOpKind::IndexedQStore) {
                 const uint32_t value = reg_q();
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
                 if (value == 0) regs_.cc |= CC_Z;
                 if (value & 0x80000000u) regs_.cc |= CC_N;
             } else {
-                set_flags_nz16(reg_w());
+                set_flags_nz16_v0(reg_w());
             }
         }
         break;
@@ -3430,9 +3536,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 2 && micro_op_.width == MicroOpWidth::Byte) {
             const uint8_t value = micro_op_.target == MicroOpTarget::A ? regs_.a : regs_.b;
-            set_flags_nz8(value);
+            set_flags_nz8_v0(value);
         } else if (completed_step == 3 && micro_op_.width == MicroOpWidth::Word) {
-            set_flags_nz16(static_cast<uint16_t>((static_cast<uint16_t>(regs_.a) << 8) | regs_.b));
+            set_flags_nz16_v0(static_cast<uint16_t>((static_cast<uint16_t>(regs_.a) << 8) | regs_.b));
         }
         break;
     case MicroOpKind::StoreExtended:
@@ -3446,9 +3552,9 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 3 && micro_op_.width == MicroOpWidth::Byte) {
             const uint8_t value = micro_op_.target == MicroOpTarget::A ? regs_.a : regs_.b;
-            set_flags_nz8(value);
+            set_flags_nz8_v0(value);
         } else if (completed_step == 4 && micro_op_.width == MicroOpWidth::Word) {
-            set_flags_nz16(static_cast<uint16_t>((static_cast<uint16_t>(regs_.a) << 8) | regs_.b));
+            set_flags_nz16_v0(static_cast<uint16_t>((static_cast<uint16_t>(regs_.a) << 8) | regs_.b));
         }
         break;
     case MicroOpKind::Sync:
@@ -3466,7 +3572,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             apply_interrupt_masks(regs_, source);
             regs_.pc = micro_op_.data;
             if (source == InterruptSource::Nmi) {
-                nmi_latched_ = false;
+                consume_nmi();
             }
             sync_wait_ = false;
             cwai_wait_ = false;
@@ -3500,7 +3606,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
                 } else {
                     apply_interrupt_masks(regs_, source);
                     if (source == InterruptSource::Nmi) {
-                        nmi_latched_ = false;
+                        consume_nmi();
                     }
                     sync_wait_ = false;
                     cwai_wait_ = false;
@@ -3728,7 +3834,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         }
         break;
     case MicroOpKind::JsrIndexed: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         const uint8_t stack_low_step = static_cast<uint8_t>(pointer_step + (micro_op_.indexed_indirect ? 2 : 0));
         if (completed_step == 0) {
@@ -3736,20 +3842,20 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (completed_step == 1) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
             }
         } else if (extension_bytes == 1 && completed_step == 2) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (extension_bytes == 2 && completed_step == 2) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (extension_bytes == 2 && completed_step == 3) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step + 1) {
@@ -3783,15 +3889,15 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         }
         break;
     case MicroOpKind::JmpIndexed: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         if (completed_step == 0) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 1) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
                 if (!micro_op_.indexed_indirect) {
                     regs_.pc = micro_op_.effective_address;
                 }
@@ -3799,7 +3905,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (extension_bytes == 1 && completed_step == 2) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
             if (!micro_op_.indexed_indirect) {
                 regs_.pc = micro_op_.effective_address;
             }
@@ -3809,7 +3915,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (extension_bytes == 2 && completed_step == 3) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
             if (!micro_op_.indexed_indirect) {
                 regs_.pc = micro_op_.effective_address;
             }
@@ -3823,27 +3929,27 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         break;
     }
     case MicroOpKind::IndexedLea: {
-        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset);
+        const uint8_t extension_bytes = indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309);
         const uint8_t pointer_step = static_cast<uint8_t>(2 + extension_bytes);
         if (completed_step == 0) {
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
         } else if (completed_step == 1) {
             micro_op_.direct_offset = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            if (indexed_extension_byte_count(micro_op_.direct_offset) == 0) {
-                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0);
+            if (indexed_extension_byte_count(micro_op_.direct_offset, mode_ == CpuMode::HD6309) == 0) {
+                micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, 0, mode_ == CpuMode::HD6309);
                 if (!micro_op_.indexed_indirect) {
                     set_lea_register_value(regs_, micro_op_.opcode, micro_op_.effective_address);
-                    if (lea_sets_flags(micro_op_.opcode)) set_flags_nz16(micro_op_.effective_address);
+                    apply_lea_flags(regs_, micro_op_.opcode, micro_op_.effective_address);
                 }
             }
         } else if (extension_bytes == 1 && completed_step == 2) {
             micro_op_.data = signals.data;
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
             if (!micro_op_.indexed_indirect) {
                 set_lea_register_value(regs_, micro_op_.opcode, micro_op_.effective_address);
-                if (lea_sets_flags(micro_op_.opcode)) set_flags_nz16(micro_op_.effective_address);
+                apply_lea_flags(regs_, micro_op_.opcode, micro_op_.effective_address);
             }
         } else if (extension_bytes == 2 && completed_step == 2) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
@@ -3851,10 +3957,10 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
         } else if (extension_bytes == 2 && completed_step == 3) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data);
+            micro_op_.effective_address = indexed_effective_address_and_update(regs_, micro_op_.direct_offset, micro_op_.data, mode_ == CpuMode::HD6309);
             if (!micro_op_.indexed_indirect) {
                 set_lea_register_value(regs_, micro_op_.opcode, micro_op_.effective_address);
-                if (lea_sets_flags(micro_op_.opcode)) set_flags_nz16(micro_op_.effective_address);
+                apply_lea_flags(regs_, micro_op_.opcode, micro_op_.effective_address);
             }
         } else if (micro_op_.indexed_indirect && completed_step == pointer_step) {
             micro_op_.data = static_cast<uint16_t>(static_cast<uint16_t>(signals.data) << 8);
@@ -3862,7 +3968,7 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
             micro_op_.data = static_cast<uint16_t>(micro_op_.data | signals.data);
             micro_op_.effective_address = micro_op_.data;
             set_lea_register_value(regs_, micro_op_.opcode, micro_op_.effective_address);
-            if (lea_sets_flags(micro_op_.opcode)) set_flags_nz16(micro_op_.effective_address);
+            apply_lea_flags(regs_, micro_op_.opcode, micro_op_.effective_address);
         }
         break;
     }
@@ -3966,15 +4072,6 @@ CpuMicrocycleStatus Cpu::complete_microcycle(const BusSignals& signals) {
     case MicroOpKind::None:
         break;
     }
-
-    micro_op_.step += 1;
-    const bool complete = micro_op_.step >= micro_op_.total_cycles;
-    const CpuMicrocycleStatus status = micro_op_status(false, complete);
-    if (complete) {
-        cycles_executed_ += micro_op_.total_cycles;
-        micro_op_ = {};
-    }
-    return status;
 }
 
 } // namespace microlind

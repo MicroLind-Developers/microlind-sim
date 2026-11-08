@@ -17,9 +17,9 @@ struct ConfigIssue {
     bool warning{};
 };
 
-std::vector<ConfigAddressRange> config_address_map(const cli::HardwareConfig& config);
-std::vector<ConfigIssue> validate_config(const cli::HardwareConfig& config);
-std::string serialize_config(const cli::HardwareConfig& resolved_config,
+std::vector<ConfigAddressRange> config_address_map(const app::HardwareConfig& config);
+std::vector<ConfigIssue> validate_config(const app::HardwareConfig& config);
+std::string serialize_config(const app::HardwareConfig& resolved_config,
                              const std::filesystem::path& destination,
                              const std::string& original_source = {});
 
@@ -31,15 +31,15 @@ public:
     bool open(const std::filesystem::path& source, std::string& error);
     bool save(const std::filesystem::path& destination, std::string& error);
     void discard();
-    [[nodiscard]] cli::HardwareConfig effective_config() const;
+    [[nodiscard]] app::HardwareConfig effective_config() const;
 
-    cli::HardwareConfig config;
+    app::HardwareConfig config;
     bool rom_enabled{true};
     bool modified{};
     std::filesystem::path path;
 
 private:
-    cli::HardwareConfig saved_config_;
+    app::HardwareConfig saved_config_;
     bool saved_rom_enabled_{true};
     std::string source_;
 };

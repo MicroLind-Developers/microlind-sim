@@ -68,8 +68,8 @@ std::string pick_file(const std::string& title, const std::vector<std::string>& 
 std::string pick_save_file(const std::string& title, const std::string& default_path, const std::vector<std::string>& filters);
 #endif
 
-microlind::cli::RomFormat selected_rom_format(int index);
-int rom_format_combo_index(microlind::cli::RomFormat format);
+microlind::app::RomFormat selected_rom_format(int index);
+int rom_format_combo_index(microlind::app::RomFormat format);
 
 struct GuiState {
     GuiRuntime runtime{microlind::CpuMode::HD6309};

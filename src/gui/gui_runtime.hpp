@@ -209,7 +209,7 @@ public:
     void clear_watchpoints();
     bool set_watchpoint_enabled(uint16_t address, bool enabled);
     bool set_watchpoint_label(uint16_t address, std::string label);
-    bool load_rom(const std::filesystem::path& path, cli::RomFormat format, uint16_t raw_base);
+    bool load_rom(const std::filesystem::path& path, app::RomFormat format, uint16_t raw_base);
     bool load_hardware_config(const std::filesystem::path& path);
     bool attach_cf_image(const std::filesystem::path& path, uint32_t minimum_sectors);
     bool remove_cf_image();

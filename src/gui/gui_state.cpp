@@ -357,21 +357,21 @@ std::string pick_save_file(const std::string& title, const std::string& default_
 }
 #endif
 
-microlind::cli::RomFormat selected_rom_format(int index) {
+microlind::app::RomFormat selected_rom_format(int index) {
     switch (index) {
-    case 0: return microlind::cli::RomFormat::Raw;
-    case 1: return microlind::cli::RomFormat::Ihex;
-    case 2: return microlind::cli::RomFormat::Srec;
-    default: return microlind::cli::RomFormat::Ihex;
+    case 0: return microlind::app::RomFormat::Raw;
+    case 1: return microlind::app::RomFormat::Ihex;
+    case 2: return microlind::app::RomFormat::Srec;
+    default: return microlind::app::RomFormat::Ihex;
     }
 }
 
-int rom_format_combo_index(microlind::cli::RomFormat format) {
+int rom_format_combo_index(microlind::app::RomFormat format) {
     switch (format) {
-    case microlind::cli::RomFormat::Raw: return 0;
-    case microlind::cli::RomFormat::Ihex: return 1;
-    case microlind::cli::RomFormat::Srec: return 2;
-    case microlind::cli::RomFormat::None: return 1;
+    case microlind::app::RomFormat::Raw: return 0;
+    case microlind::app::RomFormat::Ihex: return 1;
+    case microlind::app::RomFormat::Srec: return 2;
+    case microlind::app::RomFormat::None: return 1;
     }
     return 1;
 }

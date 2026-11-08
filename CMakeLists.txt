@@ -21,11 +21,11 @@ add_library(microlind-sim
     src/bus.cpp
     src/clock.cpp
     src/cpu.cpp
-    src/cpu_instructions.cpp
     src/cpu_micro_ops.cpp
     src/devices/compact_flash.cpp
     src/devices/interrupt_controller.cpp
     src/devices/parallel.cpp
+    src/devices/privilege_gate.cpp
     src/devices/vdc.cpp
     src/simulator.cpp
     src/devices/memory.cpp
@@ -43,11 +43,11 @@ add_library(microlind-sim-app
     src/app/serial_pty.cpp
     src/app/sim_session.cpp
     src/app/vdc_render.cpp
-    src/cli/disassembler.cpp
-    src/cli/hardware_config.cpp
-    src/cli/image_loader.cpp
-    src/cli/sim_builder.cpp
-    src/cli/util.cpp
+    src/app/disassembler.cpp
+    src/app/hardware_config.cpp
+    src/app/image_loader.cpp
+    src/app/sim_builder.cpp
+    src/app/util.cpp
 )
 target_link_libraries(microlind-sim-app PUBLIC microlind-sim)
 
@@ -55,6 +55,12 @@ add_executable(microlind-sim-cli
     src/cli/main.cpp
 )
 target_link_libraries(microlind-sim-cli PRIVATE microlind-sim-app)
+
+# Throughput benchmark; run manually from the repository root.
+add_executable(microlind-sim-bench
+    tests/bench_realtime.cpp
+)
+target_link_libraries(microlind-sim-bench PRIVATE microlind-sim-app)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -79,6 +85,8 @@ if(BUILD_TESTING)
         tests/test_privilege_gate.cpp
         tests/test_config_editor.cpp
         tests/test_cpu.cpp
+        tests/test_cpu_timing.cpp
+        tests/test_engine_parity.cpp
         tests/test_integration.cpp
         tests/test_logic.cpp
         tests/test_gui_runtime.cpp

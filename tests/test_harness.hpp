@@ -19,14 +19,14 @@ inline app::SimSession loaded_session() {
     if (!session.load_hardware_config("tests/data/hw_test.cfg")) {
         throw std::runtime_error("failed to load tests/data/hw_test.cfg");
     }
-    if (!session.load_rom("examples/bios.ihex", cli::RomFormat::Ihex, 0x8000)) {
+    if (!session.load_rom("examples/bios.ihex", app::RomFormat::Ihex, 0x8000)) {
         throw std::runtime_error("failed to load examples/bios.ihex");
     }
     session.reset();
     return session;
 }
 
-inline cli::Disasm disassemble_bytes(app::SimSession& session,
+inline app::Disasm disassemble_bytes(app::SimSession& session,
                                      uint16_t address,
                                      std::initializer_list<uint8_t> bytes) {
     uint16_t offset = 0;
@@ -36,7 +36,7 @@ inline cli::Disasm disassemble_bytes(app::SimSession& session,
     }
 
     auto& sim = session.simulator();
-    return cli::disassemble(sim.bus(), sim.cpu(), address);
+    return app::disassemble(sim.bus(), sim.cpu(), address);
 }
 
 inline std::filesystem::path test_output_path(const std::string& name) {

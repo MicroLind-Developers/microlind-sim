@@ -9,7 +9,7 @@
 
 #include "microlind/bus.hpp"
 
-namespace microlind::cli {
+namespace microlind::app {
 
 struct RomRegion {
     uint16_t start{};
@@ -89,4 +89,4 @@ struct HardwareConfig {
 
 std::optional<HardwareConfig> load_hardware_config(const std::filesystem::path& path, std::string& error);
 
-} // namespace microlind::cli
+} // namespace microlind::app

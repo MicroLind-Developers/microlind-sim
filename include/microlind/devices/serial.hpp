@@ -30,6 +30,7 @@ public:
     uint8_t read8(uint16_t offset) override;
     uint8_t peek8(uint16_t offset) override;
     void write8(uint16_t offset, uint8_t value) override;
+    [[nodiscard]] bool wants_phase_ticks() const override { return false; }
     void tick(uint32_t cycles) override;
 
     // Push a byte into the RXA FIFO.

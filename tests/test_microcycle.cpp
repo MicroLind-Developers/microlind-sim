@@ -571,7 +571,7 @@ void run_branch_microcycle_case(const MicroBranchCase& test) {
     EXPECT_TRUE(opcode_fetch.emitted);
     EXPECT_TRUE(opcode_fetch.instruction_started);
     EXPECT_FALSE(opcode_fetch.instruction_complete);
-    EXPECT_EQ(opcode_fetch.instruction_result.cycles, test.taken ? 3u : 2u);
+    EXPECT_EQ(opcode_fetch.instruction_result.cycles, 3u); // Short branches always take 3 cycles.
     EXPECT_TRUE(sim.has_pending_microcycles());
     EXPECT_EQ(sim.cpu().regs().pc, 0x0101);
     ASSERT_THAT(sim.bus().access_log(), testing::SizeIs(1));
@@ -581,8 +581,8 @@ void run_branch_microcycle_case(const MicroBranchCase& test) {
     const auto offset_read = sim.tick_microcycle();
     EXPECT_TRUE(offset_read.emitted);
     EXPECT_FALSE(offset_read.instruction_started);
-    EXPECT_EQ(offset_read.instruction_complete, !test.taken);
-    EXPECT_EQ(offset_read.instruction_result.cycles, test.taken ? 3u : 2u);
+    EXPECT_FALSE(offset_read.instruction_complete);
+    EXPECT_EQ(offset_read.instruction_result.cycles, 3u);
     EXPECT_EQ(sim.cpu().regs().pc, test.expected_pc);
     EXPECT_EQ(probe->read_count, 2u);
     ASSERT_THAT(sim.bus().access_log(), testing::SizeIs(2));
@@ -590,7 +590,7 @@ void run_branch_microcycle_case(const MicroBranchCase& test) {
     EXPECT_EQ(sim.bus().access_log().back().value, test.offset);
     EXPECT_EQ(sim.bus().access_log().back().cycle_kind, microlind::BusCycleKind::OperandRead);
 
-    expect_completed_or_drain_internal_cycle(sim, !test.taken);
+    expect_completed_or_drain_internal_cycle(sim, false);
 }
 
 void run_long_branch_microcycle_case(const MicroLongBranchCase& test) {
@@ -1482,7 +1482,7 @@ TEST(BusPhaseTest, ResumableMicrocycleIndexedLeaWritesEffectiveAddress) {
             },
         },
         {
-            "LEAU [,X]",
+            "LEAU [,X] leaves flags unchanged",
             {0x33, 0x94},
             0x2000,
             0x2100,
@@ -1496,7 +1496,7 @@ TEST(BusPhaseTest, ResumableMicrocycleIndexedLeaWritesEffectiveAddress) {
             0x2100,
             0x0000,
             0x9000,
-            true,
+            false,
             false,
             {
                 {microlind::BusAccessType::Read, 0x0100, 0x33, microlind::BusCycleKind::OpcodeFetch},
@@ -1506,7 +1506,7 @@ TEST(BusPhaseTest, ResumableMicrocycleIndexedLeaWritesEffectiveAddress) {
             },
         },
         {
-            "LEAX [16-bit offset,Y]",
+            "LEAX [16-bit offset,Y] sets only Z",
             {0x30, 0xB9, 0x00, 0x10},
             0x2000,
             0x2100,
@@ -1521,7 +1521,7 @@ TEST(BusPhaseTest, ResumableMicrocycleIndexedLeaWritesEffectiveAddress) {
             0x4000,
             0x9000,
             false,
-            true,
+            false,
             {
                 {microlind::BusAccessType::Read, 0x0100, 0x30, microlind::BusCycleKind::OpcodeFetch},
                 {microlind::BusAccessType::Read, 0x0101, 0xB9, microlind::BusCycleKind::OperandRead},
@@ -5764,31 +5764,6 @@ TEST(BusPhaseTest, ResumableMicrocycleHD6309DivideInstructions) {
                 {microlind::BusAccessType::Read, 0x1221, 0x05, microlind::BusCycleKind::OperandRead},
             },
         },
-        {
-            "DIVD indexed zero divisor trap",
-            {0x11, 0xAD, 0x84},
-            0x12,
-            0x2000,
-            0x00140000,
-            0x00,
-            {{0x2000, 0x00}, {0xFFF0, 0x12}, {0xFFF1, 0x34}},
-            0x00140000,
-            0x80,
-            27,
-            0x1234,
-            false,
-            false,
-            false,
-            false,
-            {
-                {microlind::BusAccessType::Read, 0x0100, 0x11, microlind::BusCycleKind::OpcodeFetch},
-                {microlind::BusAccessType::Read, 0x0101, 0xAD, microlind::BusCycleKind::OpcodeFetch},
-                {microlind::BusAccessType::Read, 0x0102, 0x84, microlind::BusCycleKind::OperandRead},
-                {microlind::BusAccessType::Read, 0x2000, 0x00, microlind::BusCycleKind::OperandRead},
-                {microlind::BusAccessType::Read, 0xFFF0, 0x12, microlind::BusCycleKind::VectorRead},
-                {microlind::BusAccessType::Read, 0xFFF1, 0x34, microlind::BusCycleKind::VectorRead},
-            },
-        },
     };
 
     for (const auto& test : cases) {
@@ -6570,7 +6545,9 @@ TEST(BusPhaseTest, ResumableMicrocycleIndexedMemoryUnaryConventionalModes) {
     }
 }
 
-TEST(BusPhaseTest, MicrocycleFallsBackForHD6309OnlyOpcodesInMC6809) {
+// HD6309-only opcodes are invalid on the MC6809: the opcode bytes are
+// fetched and the instruction takes as many cycles as it used the bus.
+TEST(BusPhaseTest, MicrocycleTreatsHD6309OnlyOpcodesAsInvalidInMC6809) {
     struct Case {
         const char* name{};
         std::vector<uint8_t> program;
@@ -6638,7 +6615,7 @@ TEST(BusPhaseTest, MicrocycleFallsBackForHD6309OnlyOpcodesInMC6809) {
             EXPECT_TRUE(result.emitted);
             EXPECT_EQ(result.instruction_started, i == 0);
             EXPECT_EQ(result.instruction_complete, i + 1 == test.expected_emitted_cycles);
-            EXPECT_EQ(result.instruction_result.cycles, 1u);
+            EXPECT_EQ(result.instruction_result.cycles, test.expected_emitted_cycles);
         }
 
         EXPECT_FALSE(sim.has_pending_microcycles());

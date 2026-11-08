@@ -20,19 +20,34 @@ class W65C22;
 class XR88C92;
 }
 
-namespace microlind::cli {
+namespace microlind::app {
 
-Simulator build_sim(
-    CpuMode mode,
-    const LoadedImage* image,
-    const HardwareConfig* cfg,
-    microlind::devices::XR88C92** serial_out = nullptr,
-    std::function<void(uint8_t)> serial_tx = nullptr,
-    std::shared_ptr<microlind::devices::MapperState>* mapper_state_out = nullptr,
-    microlind::devices::CompactFlash** cf_out = nullptr,
-    microlind::devices::W65C22** parallel_out = nullptr,
-    microlind::devices::Vdc8568** vdc_out = nullptr,
-    std::vector<std::string>* diagnostics_out = nullptr,
-    microlind::devices::CompactFlash** cf2_out = nullptr);
+// Non-owning handles to the devices a built machine contains. Pointers are
+// null for devices the configuration does not include, and stay valid for
+// the lifetime of the Simulator they were built into (also after moves).
+struct DeviceHandles {
+    microlind::devices::XR88C92* serial{};
+    microlind::devices::W65C22* parallel{};
+    microlind::devices::Vdc8568* vdc{};
+    microlind::devices::CompactFlash* cf{};
+    microlind::devices::CompactFlash* cf2{};
+    std::shared_ptr<microlind::devices::MapperState> mapper_state;
+};
 
-} // namespace microlind::cli
+struct MachineOptions {
+    // Serial channel A transmit sink. Empty prints each byte to stdout.
+    std::function<void(uint8_t)> serial_tx;
+};
+
+struct Machine {
+    Simulator sim;
+    DeviceHandles devices;
+    // Build-time PLD validation and bus-mode messages, in order.
+    std::vector<std::string> diagnostics;
+};
+
+// Builds the simulated board described by cfg (or a flat RAM/ROM machine
+// without one), loads image into it and resets the CPU from its vector.
+Machine build_machine(CpuMode mode, const LoadedImage* image, const HardwareConfig* cfg, MachineOptions options = {});
+
+} // namespace microlind::app

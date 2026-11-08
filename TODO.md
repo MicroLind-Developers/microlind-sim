@@ -33,22 +33,33 @@
 
 ## CPU Specification Compliance
 
-- Keep micro-op parity with regular execution modes.
-  - Add parity tests when new CPU instructions or timing fixes are added.
-  - Keep checking 6809 mode, HD6309 emulation mode, and HD6309 native mode.
+- Keep the CPU engine covered.
+  - The micro-op engine is the only execution engine: Run, Micro-Run and
+    `Cpu::tick()` all drive it. `tests/test_engine_parity.cpp` sweeps every
+    opcode in MC6809, HD6309 emulation and HD6309 native mode against digests
+    recorded from the former per-instruction handler engine; regenerate them
+    only for an intended behaviour change.
+  - Add focused tests when instructions or timing change.
 
 - Continue CPU implementation cleanup.
-  - Consider splitting the private `cpu_detail.hpp` helper set into smaller focused helper headers if it keeps growing.
-  - Keep `cpu.cpp`, `cpu_instructions.cpp`, and `cpu_micro_ops.cpp` aligned around shared helper behavior.
+  - Done: split the private `cpu_detail.hpp` helper set into ordered part headers (`cpu_alu.hpp`, `cpu_decode.hpp`, `cpu_cycles.hpp`, `cpu_execute.hpp`, `cpu_stack_interrupt.hpp`, `cpu_bus_cycles.hpp`), and removed the ALU/mode helpers duplicated in `cpu_instructions.cpp`.
+  - Done: one CPU engine. The per-instruction handler engine (`cpu_instructions.cpp`) and the replay of its bus cycles were removed; HD6309 native timing drops the earliest dead cycles of each micro-op layout.
+  - `cpu_micro_ops.cpp` is large (~4k lines): each kind repeats its step layout in `micro_op_signals()` and `apply_micro_step()`. Consider describing layouts once (addressing-mode cycle templates plus an operation).
 
 - Improve cycle accuracy.
   - Continue auditing implemented 6809 and HD6309 cycle counts against `docs/hd6309ref.txt`.
   - Account for remaining MD native/emulation timing where the HD6309 differs.
   - Add more representative cycle-count tests as instruction coverage expands.
   - Done: corrected and covered documented `JSR` direct/indexed/extended timing.
+  - Done: HD6309 native-mode fixed timing comes from one table (`src/cpu_timing.hpp`) generated from `docs/hd6309ref.txt`, checked for every entry in both execution engines.
+  - Done: short branches take 3 cycles taken or not; `LDY #imm` is 4 cycles in both modes.
+  - Done: HD6309 illegal-instruction and divide-by-zero traps stack the entire frame (W too in native mode), set E/I/F, and vector through `$FFF0`; TFM accepts D; LEAX/LEAY set only Z and LEAS/LEAU no flags.
+  - Trap timing after detection follows SWI (18 emulation / 20 native cycles); confirm against hardware when possible.
 
 - Complete interrupt execution.
   - Compare `CWAI`/`SYNC` wake-up timing against hardware traces when available.
+  - Disarm NMI after reset until S is first loaded (6809 behavior), once NMI is wired to a board source.
+  - FIRQ and NMI are `InterruptLine`s with no board driver yet; wire them from `hw.cfg` when hardware uses them.
 
 - Improve TFM execution accuracy.
   - Consider modeling interruptible transfer behavior.
@@ -71,6 +82,6 @@
 - Deepen MOS 8563/8568 VDC behavior as software needs it.
   - Done: implement the VDC block fill command.
   - Done: render text and attributes from VDC character-generator RAM.
-  - Add the VDC block copy command.
-  - Add graphical mode once firmware or tests need it.
+  - Done: implement the VDC block copy command.
+  - Finish graphical mode (bitmap rendering exists for the basic profile; interlace, scrolling and other cell geometries are unsupported).
   - Improve ready/vblank/update timing after the first always-ready model.

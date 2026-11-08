@@ -68,7 +68,8 @@ void update_pc_speaker(GuiState& state, PcSpeakerAudio& audio, double elapsed_se
         parallel.timer1_running && (parallel.ddr_b & 0x80) != 0;
 
     if (running && status.mode == microlind::gui::RuntimeMode::TrueRun && timer_square_wave) {
-        const double half_period_cycles = static_cast<double>(parallel.timer1_latch) + 1.0;
+        // W65C22 free-run: each half period is N+2 cycles (datasheet Figure 2-4).
+        const double half_period_cycles = static_cast<double>(parallel.timer1_latch) + 2.0;
         frequency_hz = static_cast<double>(status.true_target_hz) / (2.0 * half_period_cycles);
     } else if (
         running && elapsed_seconds > 0.0 && status.total_cycles >= state.speaker_last_cycles &&

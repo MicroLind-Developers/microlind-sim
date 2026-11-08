@@ -7,7 +7,7 @@
 #include <fstream>
 #include <string_view>
 
-namespace microlind::cli {
+namespace microlind::app {
 
 namespace {
 
@@ -254,4 +254,4 @@ std::optional<HardwareConfig> load_hardware_config(const std::filesystem::path& 
     return cfg;
 }
 
-} // namespace microlind::cli
+} // namespace microlind::app

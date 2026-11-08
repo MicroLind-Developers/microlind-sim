@@ -11,7 +11,7 @@
 #include "microlind/bus.hpp"
 #include "microlind/cpu.hpp"
 
-namespace microlind::cli {
+namespace microlind::app {
 namespace {
 
 enum class OperandKind { None, Immediate, Direct, Extended, Indexed };
@@ -526,4 +526,4 @@ Disasm disassemble(Bus& bus, Cpu& cpu, uint16_t pc) {
     return fallback(0x00, op0, static_cast<uint16_t>(pc + 1), name, len);
 }
 
-} // namespace microlind::cli
+} // namespace microlind::app

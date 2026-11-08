@@ -32,7 +32,7 @@ public:
 
     CpuTickResult tick();
     SimulatorMicrocycleResult tick_microcycle();
-    [[nodiscard]] bool has_pending_microcycles() const { return cpu_.has_pending_micro_ops() || !pending_bus_cycles_.empty(); }
+    [[nodiscard]] bool has_pending_microcycles() const { return cpu_.has_pending_micro_ops(); }
     void run_cycles(uint64_t count);
 
     Cpu& cpu() { return cpu_; }
@@ -50,16 +50,12 @@ public:
     void tick_clock(uint64_t cycles);
 
 private:
-    void queue_instruction_microcycles();
-    SimulatorMicrocycleResult emit_pending_microcycle(bool instruction_started);
     SimulatorMicrocycleResult emit_cpu_microcycle();
     SimulatorMicrocycleResult emit_cpu_wait_microcycle();
 
     Cpu cpu_;
     Bus bus_;
     Clock clock_;
-    std::vector<BusSignals> pending_bus_cycles_{};
-    CpuTickResult pending_instruction_result_{};
 };
 
 // Helper to create a RAM/ROM mapping for quick bring-up.

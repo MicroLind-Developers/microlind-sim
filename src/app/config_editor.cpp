@@ -22,7 +22,7 @@ std::filesystem::path resolve(const std::filesystem::path& value, const std::fil
     return value.empty() ? value : absolute_path(value.is_absolute() ? value : directory / value);
 }
 
-void relative_paths(cli::HardwareConfig& config, const std::filesystem::path& directory) {
+void relative_paths(app::HardwareConfig& config, const std::filesystem::path& directory) {
     for (auto* value : {&config.cf.image_path, &config.cf2.image_path, &config.logic.signal_logic_path,
                        &config.logic.memory_logic_path, &config.logic.address_logic_path}) {
         if (!value->empty()) {
@@ -65,9 +65,9 @@ const std::map<std::string, std::set<std::string>> known_keys{
 
 } // namespace
 
-std::vector<ConfigAddressRange> config_address_map(const cli::HardwareConfig& config) {
+std::vector<ConfigAddressRange> config_address_map(const app::HardwareConfig& config) {
     std::vector<ConfigAddressRange> result;
-    std::vector<cli::MapperWindowConfig> windows;
+    std::vector<app::MapperWindowConfig> windows;
     const bool banked = config.ram.present && config.mapper.present && config.ram.bank_size && config.ram.available;
     if (banked) {
         for (const auto& window : config.mapper.windows) if (window.present) windows.push_back(window);
@@ -120,7 +120,7 @@ std::vector<ConfigAddressRange> config_address_map(const cli::HardwareConfig& co
     return result;
 }
 
-std::vector<ConfigIssue> validate_config(const cli::HardwareConfig& config) {
+std::vector<ConfigIssue> validate_config(const app::HardwareConfig& config) {
     std::vector<ConfigIssue> issues;
     const auto add = [&](const std::string& section, std::string message, bool warning = false) {
         issues.push_back({section, std::move(message), warning});
@@ -190,23 +190,23 @@ std::vector<ConfigIssue> validate_config(const cli::HardwareConfig& config) {
     return issues;
 }
 
-std::string serialize_config(const cli::HardwareConfig& config, const std::filesystem::path& destination,
+std::string serialize_config(const app::HardwareConfig& config, const std::filesystem::path& destination,
                              const std::string& original_source) {
     std::map<std::string, std::string> extras;
     std::string prefix, unknown, section, identity;
     int rom_index = 0;
     std::istringstream original(original_source);
     for (std::string line; std::getline(original, line);) {
-        const auto trimmed = cli::trim(line);
+        const auto trimmed = app::trim(line);
         if (trimmed.size() >= 2 && trimmed.front() == '[' && trimmed.back() == ']') {
-            section = section_name(cli::trim(trimmed.substr(1, trimmed.size() - 2)));
+            section = section_name(app::trim(trimmed.substr(1, trimmed.size() - 2)));
             identity = section == "ROM" ? "ROM" + std::to_string(rom_index++) : section;
             if (!known_keys.contains(section)) unknown += line + '\n';
         } else if (section.empty()) prefix += line + '\n';
         else if (!known_keys.contains(section)) unknown += line + '\n';
         else {
             const auto equals = trimmed.find('=');
-            const auto key = section_name(cli::trim(trimmed.substr(0, equals)));
+            const auto key = section_name(app::trim(trimmed.substr(0, equals)));
             if (trimmed.empty() || trimmed.front() == '#' || trimmed.front() == ';' ||
                 equals == std::string::npos || !known_keys.at(section).contains(key)) extras[identity] += line + '\n';
             else if (key != "IMAGE" && key != "IMAGE_PATH" && key.find("LOGIC") == std::string::npos) {
@@ -289,7 +289,7 @@ bool ConfigEditor::open(const std::filesystem::path& source, std::string& error)
     error.clear();
     if (source.empty()) { error = "Choose a config file path."; return false; }
     const auto filename = absolute_path(source);
-    auto loaded = cli::load_hardware_config(filename, error);
+    auto loaded = app::load_hardware_config(filename, error);
     if (!loaded) return false;
     std::ifstream input(filename);
     std::ostringstream content;
@@ -306,7 +306,7 @@ bool ConfigEditor::open(const std::filesystem::path& source, std::string& error)
     return true;
 }
 
-cli::HardwareConfig ConfigEditor::effective_config() const {
+app::HardwareConfig ConfigEditor::effective_config() const {
     auto result = config;
     if (!rom_enabled) result.roms.clear();
     const auto directory = path.empty() ? std::filesystem::current_path() : path.parent_path();

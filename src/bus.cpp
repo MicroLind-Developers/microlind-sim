@@ -1,6 +1,7 @@
 #include "microlind/bus.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdio>
 #include <utility>
 
@@ -68,6 +69,16 @@ BusSignals signals_from_access(const BusAccess& access) {
     return signals;
 }
 
+// Appends to a bounded log. Trimming happens once the log reaches twice its
+// limit, so the cost of erasing is spread over `limit` appends.
+template <typename T, typename U>
+void append_bounded(std::vector<T>& log, U&& entry, std::size_t limit) {
+    log.push_back(std::forward<U>(entry));
+    if (log.size() >= 2 * limit) {
+        log.erase(log.begin(), log.end() - static_cast<std::ptrdiff_t>(limit));
+    }
+}
+
 BusSignals idle_signals(uint16_t address, BusCycleKind cycle_kind) {
     BusSignals signals;
     signals.memory_enable = false;
@@ -107,8 +118,27 @@ std::optional<BusError> Bus::map_device(
         }
         return a.start < b.start;
     });
+    rebuild_device_index();
 
     return std::nullopt;
+}
+
+void Bus::rebuild_device_index() {
+    std::fill(device_index_.begin(), device_index_.end(), 0);
+    tick_devices_.clear();
+    phase_devices_.clear();
+    for (std::size_t i = 0; i < devices_.size(); ++i) {
+        const MappedDevice& m = devices_[i];
+        if (i < 255) {
+            std::fill(
+                device_index_.begin() + m.start,
+                device_index_.begin() + m.end + 1,
+                static_cast<uint8_t>(i + 1));
+        }
+        devices_[i].ticks = m.device->wants_ticks();
+        if (devices_[i].ticks) tick_devices_.push_back(m.device.get());
+        if (m.device->wants_phase_ticks()) phase_devices_.push_back(m.device.get());
+    }
 }
 
 void Bus::set_decoder(BusDecodeMode mode, std::function<BusDecodeResult(const BusSignals&)> decoder) {
@@ -135,6 +165,10 @@ BusSignals access_signals(BusAccessType type, uint16_t address, uint8_t value, B
 } // namespace
 
 Bus::MappedDevice* Bus::find_range_device(uint16_t address) {
+    if (const uint8_t index = device_index_[address]; index != 0) {
+        return &devices_[index - 1];
+    }
+    if (devices_.size() < 255) return nullptr;
     const auto it = std::find_if(devices_.begin(), devices_.end(), [&](const MappedDevice& m) {
         return m.contains(address);
     });
@@ -142,28 +176,34 @@ Bus::MappedDevice* Bus::find_range_device(uint16_t address) {
 }
 
 Bus::MappedDevice* Bus::find_selected_device(uint16_t address, BusDeviceSelect select) {
+    if (MappedDevice* range = find_range_device(address); range && range->select == select) {
+        return range;
+    }
     const auto it = std::find_if(devices_.begin(), devices_.end(), [&](const MappedDevice& m) {
         return m.select == select && m.contains(address);
     });
     return it == devices_.end() ? nullptr : &*it;
 }
 
-Bus::MappedDevice* Bus::find_bus_cycle_device(const BusSignals& signals) {
-    MappedDevice* device = nullptr;
-    if (signals.mapped_select != BusDeviceSelect::None) {
-        device = find_selected_device(signals.address, signals.mapped_select);
-    }
-    if (!device) {
-        device = find_range_device(signals.address);
-    }
-    return device;
+void Bus::log_decode_issue(std::string message) {
+    append_bounded(decode_log_, std::move(message), kDecodeLogLimit);
 }
 
-void Bus::log_decode_issue(std::string message) {
-    decode_log_.push_back(std::move(message));
-    if (decode_log_.size() > 256) {
-        decode_log_.erase(decode_log_.begin());
-    }
+void Bus::log_phase(const BusSignals& signals) {
+    append_bounded(phase_log_, signals, kPhaseLogLimit);
+}
+
+void Bus::log_access_signals(const BusSignals& signals) {
+    if (!signals.log_access || !access_logging_) return;
+    append_bounded(access_log_, BusAccess{
+        signals.rw ? BusAccessType::Read : BusAccessType::Write,
+        signals.address,
+        signals.data,
+        signals.decoded_select,
+        signals.mapped_select,
+        signals.cycle_kind,
+        signals.apply_read,
+        signals.apply_write}, kAccessLogLimit);
 }
 
 BusDecodeResult Bus::decode_signals(const BusSignals& signals, bool log_diagnostics) {
@@ -238,64 +278,59 @@ Bus::ResolvedAccess Bus::resolve_access(
     };
 }
 
-void Bus::record_access(BusAccess access) {
-    if (defer_bus_cycles_) {
-        BusSignals signals = signals_from_access(access);
-        signals.log_access = access_logging_;
-        deferred_bus_cycles_.push_back(signals);
-        return;
-    }
+void Bus::record_access(BusAccess access, bool decoded) {
     if (access_logging_) {
-        access_log_.push_back(access);
+        append_bounded(access_log_, access, kAccessLogLimit);
     }
-    tick_bus_cycle(signals_from_access(access));
+    BusSignals signals = signals_from_access(access);
+    signals.decoded = decoded;
+    tick_bus_cycle(signals);
 }
 
-void Bus::qualify_vector(const BusSignals& signals) {
-    if (gate_enabled_ && signals.memory_enable && signals.rw && !signals.ba && signals.bs
-        && signals.cycle_kind == BusCycleKind::VectorRead
-        && signals.address >= 0xFFFA) {
-        privileged_ = true; // SWI/NMI/reset, either byte; IRQ/trap/SWI2/3 excluded.
-    }
+void Bus::set_policy(std::unique_ptr<BusPolicy> policy) {
+    policy_ = std::move(policy);
+    policy_window_ = policy_ ? policy_->window() : BusPolicy::Window{};
 }
 
-bool Bus::permit_write(uint16_t address) {
-    if (!gate_enabled_ || address < 0xF400 || address > 0xF7FF) return true;
-    if (!privileged_) return false;
-    if (address == 0xF405) {
-        privileged_ = false;
-        return false; // The latch consumes the write, never a peripheral.
+// Performs a read or write carried by a bus cycle (the CPU's micro-op
+// engine). The target is resolved exactly as read8/write8 do:
+// PLD routing in route mode, range map otherwise, with decode diagnostics.
+void Bus::apply_cycle_access(BusSignals& signals) {
+    observe_vector_fetch(signals);
+    if (!signals.apply_read && !signals.apply_write) {
+        return; // a direct read8/write8 cycle: already performed
     }
-    return true;
-}
-
-void Bus::apply_deferred_access(BusSignals& signals) {
-    qualify_vector(signals);
-    if (signals.apply_read && gate_enabled_ && signals.address == 0xF405) {
-        signals.data = privileged_ ? 0x80 : 0x00; // Lower bits deliberately unspecified.
-    } else if (MappedDevice* device = find_bus_cycle_device(signals)) {
-        if (signals.apply_read) signals.data = device->device->read8(device->offset(signals.address));
-    }
-    if (signals.apply_write && permit_write(signals.address)) {
-        if (MappedDevice* device = find_bus_cycle_device(signals)) {
-            device->device->write8(device->offset(signals.address), signals.data);
+    const BusAccessType type = signals.apply_write ? BusAccessType::Write : BusAccessType::Read;
+    const ResolvedAccess resolved = resolve_access(type, signals.address, signals.data, signals.cycle_kind, true);
+    signals.decoded_select = resolved.decoded_select;
+    signals.mapped_select = resolved.mapped_select;
+    // bus_cycle_count_ already includes this cycle; devices catch up to
+    // its start.
+    catch_up_devices(resolved.device, 1);
+    if (signals.apply_read) {
+        if (policy_claims(signals.address)) {
+            signals.data = policy_->read(signals.address);
+        } else if (resolved.device) {
+            signals.data = resolved.device->device->read8(resolved.device->offset(signals.address));
         }
+    }
+    if (signals.apply_write && permit_write(signals.address) && resolved.device) {
+        resolved.device->device->write8(resolved.device->offset(signals.address), signals.data);
     }
 }
 
 uint8_t Bus::read8(uint16_t address, BusCycleKind cycle_kind) {
-    if (!defer_bus_cycles_) qualify_vector(access_signals(BusAccessType::Read, address, 0xFF, cycle_kind));
-    if (gate_enabled_ && address == 0xF405) {
-        const uint8_t value = privileged_ ? 0x80 : 0x00;
+    observe_vector_fetch(access_signals(BusAccessType::Read, address, 0xFF, cycle_kind));
+    if (policy_claims(address)) {
+        const uint8_t value = policy_->read(address);
         record_access(BusAccess{BusAccessType::Read, address, value, BusDeviceSelect::None,
-            BusDeviceSelect::None, cycle_kind, defer_bus_cycles_, false});
+            BusDeviceSelect::None, cycle_kind, false, false}, false);
         return value;
     }
     ResolvedAccess resolved = resolve_access(BusAccessType::Read, address, 0xFF, cycle_kind, true);
     if (resolved.device) {
-        const uint8_t value = defer_bus_cycles_
-            ? resolved.device->device->peek8(resolved.device->offset(address))
-            : resolved.device->device->read8(resolved.device->offset(address));
+        catch_up_devices(resolved.device);
+        const uint8_t value = resolved.device->device->read8(resolved.device->offset(address));
         record_access(BusAccess{
             BusAccessType::Read,
             address,
@@ -303,16 +338,16 @@ uint8_t Bus::read8(uint16_t address, BusCycleKind cycle_kind) {
             resolved.decoded_select,
             resolved.mapped_select,
             cycle_kind,
-            defer_bus_cycles_,
-            false});
+            false,
+            false}, true);
         return value;
     }
-    record_access(BusAccess{BusAccessType::Read, address, 0xFF, resolved.decoded_select, resolved.mapped_select, cycle_kind});
+    record_access(BusAccess{BusAccessType::Read, address, 0xFF, resolved.decoded_select, resolved.mapped_select, cycle_kind}, true);
     return 0xFF;
 }
 
 uint8_t Bus::peek8(uint16_t address) {
-    if (gate_enabled_ && address == 0xF405) return privileged_ ? 0x80 : 0x00;
+    if (policy_claims(address)) return policy_->read(address);
     ResolvedAccess resolved = resolve_access(BusAccessType::Read, address, 0xFF, BusCycleKind::Internal, false);
     if (resolved.device) {
         return resolved.device->device->peek8(resolved.device->offset(address));
@@ -330,80 +365,76 @@ void Bus::write8(uint16_t address, uint8_t value, BusCycleKind cycle_kind) {
         resolved.mapped_select,
         cycle_kind,
         false,
-        defer_bus_cycles_ && (resolved.device != nullptr || (gate_enabled_ && address == 0xF405))};
-    const bool permitted = defer_bus_cycles_ || permit_write(address);
-    if (resolved.device && !defer_bus_cycles_ && permitted) {
+        false};
+    // The policy sees every write, even to an unmapped address.
+    const bool permitted = permit_write(address);
+    if (resolved.device && permitted) {
+        catch_up_devices(resolved.device);
         resolved.device->device->write8(resolved.device->offset(address), value);
     }
-    record_access(access);
+    record_access(access, true);
 }
 
 void Bus::tick_devices(uint32_t cycles) {
-    for (auto& m : devices_) {
-        m.device->tick(cycles);
+    for (BusDevice* device : tick_devices_) {
+        device->tick(cycles);
+    }
+}
+
+void Bus::begin_instruction_timing() {
+    instruction_timing_ = true;
+    instruction_start_cycle_ = bus_cycle_count_;
+    delivered_cycles_ = 0;
+}
+
+void Bus::finish_instruction_timing(uint32_t instruction_cycles) {
+    instruction_timing_ = false;
+    if (instruction_cycles > delivered_cycles_) {
+        tick_devices(static_cast<uint32_t>(instruction_cycles - delivered_cycles_));
+    }
+}
+
+void Bus::catch_up_devices(const MappedDevice* accessed, uint64_t current_cycles) {
+    if (!instruction_timing_ || !accessed || !accessed->ticks) return;
+    const uint64_t elapsed = bus_cycle_count_ - current_cycles - instruction_start_cycle_;
+    if (elapsed > delivered_cycles_) {
+        tick_devices(static_cast<uint32_t>(elapsed - delivered_cycles_));
+        delivered_cycles_ = elapsed;
     }
 }
 
 void Bus::tick_idle_cycles(uint32_t cycles, uint16_t idle_address, BusCycleKind cycle_kind) {
     for (uint32_t i = 0; i < cycles; ++i) {
-        BusSignals signals = idle_signals(idle_address, cycle_kind);
-        if (defer_bus_cycles_) {
-            deferred_bus_cycles_.push_back(signals);
-        } else {
-            tick_bus_cycle(signals);
-        }
+        tick_bus_cycle(idle_signals(idle_address, cycle_kind));
     }
-}
-
-void Bus::tick_bus_cycles(uint32_t cycles, const std::vector<BusAccess>& accesses, uint16_t idle_address) {
-    for (uint32_t i = 0; i < cycles; ++i) {
-        const BusSignals signals = i < accesses.size() ? signals_from_access(accesses[i]) : idle_signals(idle_address, BusCycleKind::Idle);
-        if (defer_bus_cycles_) {
-            deferred_bus_cycles_.push_back(signals);
-        } else {
-            tick_bus_cycle(signals);
-        }
-    }
-}
-
-void Bus::begin_deferred_bus_cycles() {
-    deferred_bus_cycles_.clear();
-    defer_bus_cycles_ = true;
-}
-
-std::vector<BusSignals> Bus::take_deferred_bus_cycles() {
-    defer_bus_cycles_ = false;
-    return std::move(deferred_bus_cycles_);
 }
 
 void Bus::tick_bus_cycle(BusSignals signals) {
     ++bus_cycle_count_;
     if (!detailed_bus_phases_) {
         set_phase(signals, BusPhase::QLowEHigh);
-        const BusDecodeResult decoded = decode_signals(signals, false);
-        signals.decoded_select = decoded.selected ? decoded.select : BusDeviceSelect::None;
-        if (signals.mapped_select == BusDeviceSelect::None && signals.memory_enable) {
-            if (MappedDevice* mapped = find_range_device(signals.address)) {
-                signals.mapped_select = mapped->select;
+        if (signals.apply_read || signals.apply_write) {
+            // Resolves (decodes) the access itself.
+            apply_cycle_access(signals);
+        } else {
+            observe_vector_fetch(signals);
+            // Direct accesses were already decoded with these exact signals.
+            if (!signals.decoded) {
+                const BusDecodeResult decoded = decode_signals(signals, false);
+                signals.decoded_select = decoded.selected ? decoded.select : BusDeviceSelect::None;
+            }
+            if (signals.mapped_select == BusDeviceSelect::None && signals.memory_enable) {
+                if (MappedDevice* mapped = find_range_device(signals.address)) {
+                    signals.mapped_select = mapped->select;
+                }
             }
         }
-        apply_deferred_access(signals);
         last_signals_ = signals;
-        if (signals.log_access && access_logging_) {
-            access_log_.push_back(BusAccess{
-                signals.rw ? BusAccessType::Read : BusAccessType::Write,
-                signals.address,
-                signals.data,
-                signals.decoded_select,
-                signals.mapped_select,
-                signals.cycle_kind,
-                signals.apply_read,
-                signals.apply_write});
-        }
+        log_access_signals(signals);
         return;
     }
 
-    bool applied_deferred_access = false;
+    bool applied_cycle_access = false;
     constexpr BusPhase phases[] = {
         BusPhase::QHighELow,
         BusPhase::QHighEHigh,
@@ -413,6 +444,7 @@ void Bus::tick_bus_cycle(BusSignals signals) {
 
     for (const BusPhase phase : phases) {
         set_phase(signals, phase);
+        // E and Q change each phase, so the PLD must be decoded per phase.
         const BusDecodeResult decoded = decode_signals(signals, false);
         signals.decoded_select = decoded.selected ? decoded.select : BusDeviceSelect::None;
         if (signals.mapped_select == BusDeviceSelect::None && signals.memory_enable) {
@@ -420,30 +452,17 @@ void Bus::tick_bus_cycle(BusSignals signals) {
                 signals.mapped_select = mapped->select;
             }
         }
-        if (!applied_deferred_access && signals.phase == BusPhase::QLowEHigh) {
-            apply_deferred_access(signals);
-            applied_deferred_access = true;
+        if (!applied_cycle_access && signals.phase == BusPhase::QLowEHigh) {
+            apply_cycle_access(signals);
+            applied_cycle_access = true;
         }
         last_signals_ = signals;
-        phase_log_.push_back(signals);
-        if (phase_log_.size() > 1024) {
-            phase_log_.erase(phase_log_.begin());
-        }
-        for (auto& m : devices_) {
-            m.device->tick_phase(signals);
+        log_phase(signals);
+        for (BusDevice* device : phase_devices_) {
+            device->tick_phase(signals);
         }
     }
-    if (signals.log_access && access_logging_) {
-        access_log_.push_back(BusAccess{
-            signals.rw ? BusAccessType::Read : BusAccessType::Write,
-            signals.address,
-            signals.data,
-            signals.decoded_select,
-            signals.mapped_select,
-            signals.cycle_kind,
-            signals.apply_read,
-            signals.apply_write});
-    }
+    log_access_signals(signals);
 }
 
 std::vector<std::string> Bus::map_summary() const {

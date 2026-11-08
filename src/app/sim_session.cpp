@@ -66,7 +66,7 @@ private:
 };
 
 uint8_t mapper_bits_for_address(
-    const cli::HardwareConfig& cfg,
+    const app::HardwareConfig& cfg,
     const devices::MapperState* mapper_state,
     uint16_t address) {
     if (!cfg.mapper.present || mapper_state == nullptr) return 0;
@@ -92,18 +92,20 @@ uint8_t mapper_bits_for_address(
 
 SimSession::SimSession(CpuMode mode)
     : mode_(mode),
-      sim_(cli::build_sim(
-          mode_,
-          nullptr,
-          nullptr,
-          &serial_dev_,
-          [this](uint8_t value) { on_serial_tx(value); },
-          &mapper_state_,
-          &cf_dev_,
-          &parallel_dev_,
-          &vdc_dev_)) {
-    bind_serial_b();
+      sim_(mode_, 1'000'000) {
+    adopt(app::build_machine(mode_, nullptr, nullptr, machine_options()));
     add_log("Session ready.");
+}
+
+app::MachineOptions SimSession::machine_options() {
+    return app::MachineOptions{.serial_tx = [this](uint8_t value) { on_serial_tx(value); }};
+}
+
+std::vector<std::string> SimSession::adopt(app::Machine machine) {
+    sim_ = std::move(machine.sim);
+    devices_ = std::move(machine.devices);
+    bind_serial_b();
+    return std::move(machine.diagnostics);
 }
 
 void SimSession::set_mode(CpuMode mode) {
@@ -112,13 +114,13 @@ void SimSession::set_mode(CpuMode mode) {
     rebuild("Changed CPU mode.");
 }
 
-bool SimSession::load_rom(const std::filesystem::path& path, cli::RomFormat format, uint16_t raw_base) {
+bool SimSession::load_rom(const std::filesystem::path& path, app::RomFormat format, uint16_t raw_base) {
     if (path.empty()) {
         add_log("ROM path is empty.");
         return false;
     }
 
-    auto loaded = cli::load_image(path, format, raw_base);
+    auto loaded = app::load_image(path, format, raw_base);
     if (!loaded || loaded->data.empty()) {
         add_log("Failed to load ROM: " + path.string());
         return false;
@@ -136,7 +138,7 @@ bool SimSession::load_hardware_config(const std::filesystem::path& path) {
     }
 
     std::string error;
-    auto loaded = cli::load_hardware_config(path, error);
+    auto loaded = app::load_hardware_config(path, error);
     if (!loaded) {
         add_log("Config error: " + error);
         return false;
@@ -177,8 +179,8 @@ bool SimSession::remove_cf_image() {
 
     hw_cfg_->cf.image_path.clear();
     hw_cfg_->cf.sectors = 0;
-    if (cf_dev_) {
-        cf_dev_->unload_disk_image();
+    if (devices_.cf) {
+        devices_.cf->unload_disk_image();
     }
     add_log("Removed CF image.");
     return true;
@@ -214,7 +216,7 @@ void SimSession::reset() {
 CpuTickResult SimSession::step_instruction() {
     poll_serial_ports();
     const uint16_t pc = sim_.cpu().regs().pc;
-    const auto disasm = cli::disassemble(sim_.bus(), sim_.cpu(), pc);
+    const auto disasm = app::disassemble(sim_.bus(), sim_.cpu(), pc);
     sim_.bus().clear_access_log();
     sim_.bus().clear_decode_log();
     CpuTickResult result = sim_.tick();
@@ -229,7 +231,7 @@ CpuTickResult SimSession::step_instruction() {
 SimulatorMicrocycleResult SimSession::step_microcycle() {
     poll_serial_ports();
     const uint16_t pc = sim_.cpu().regs().pc;
-    const auto disasm = cli::disassemble(sim_.bus(), sim_.cpu(), pc);
+    const auto disasm = app::disassemble(sim_.bus(), sim_.cpu(), pc);
     sim_.bus().clear_access_log();
     sim_.bus().clear_decode_log();
     SimulatorMicrocycleResult result = sim_.tick_microcycle();
@@ -357,7 +359,7 @@ std::optional<uint16_t> SimSession::step_over_target() {
     case 0xAD: // JSR indexed
     case 0xBD: // JSR extended
     case 0x17: { // LBSR
-        const auto disasm = cli::disassemble(sim_.bus(), sim_.cpu(), pc);
+        const auto disasm = app::disassemble(sim_.bus(), sim_.cpu(), pc);
         return static_cast<uint16_t>(pc + std::max<uint8_t>(disasm.length, 1));
     }
     default:
@@ -389,13 +391,13 @@ bool SimSession::inject_serial_text(std::string_view text) {
 }
 
 bool SimSession::inject_serial_bytes(const std::vector<uint8_t>& bytes) {
-    if (!serial_dev_) {
+    if (!devices_.serial) {
         add_log("No serial device is mapped.");
         return false;
     }
 
     for (uint8_t ch : bytes) {
-        serial_dev_->inject_rx(ch);
+        devices_.serial->inject_rx(ch);
     }
     add_log("Injected " + std::to_string(bytes.size()) + " serial byte(s).");
     return true;
@@ -409,7 +411,7 @@ bool SimSession::set_serial_pty_enabled(bool channel_b, bool enabled) {
         add_log("Serial " + label + " PTY disabled.");
         return true;
     }
-    if (!serial_dev_) {
+    if (!devices_.serial) {
         add_log("No serial device is mapped.");
         return false;
     }
@@ -422,13 +424,13 @@ bool SimSession::set_serial_pty_enabled(bool channel_b, bool enabled) {
 }
 
 void SimSession::poll_serial_ports() {
-    if (!serial_dev_) return;
+    if (!devices_.serial) return;
     for (std::size_t channel = 0; channel < serial_ports_.size(); ++channel) {
         auto& port = serial_ports_[channel];
         if (!port.is_open()) continue;
         port.poll([this, channel](uint8_t value) {
-            if (channel == 0) serial_dev_->inject_rx(value);
-            else serial_dev_->inject_rx_b(value);
+            if (channel == 0) devices_.serial->inject_rx(value);
+            else devices_.serial->inject_rx_b(value);
         });
         if (!port.is_open()) add_log(port.error());
     }
@@ -440,103 +442,103 @@ SerialSnapshot SimSession::serial_snapshot() const {
         snapshot.pty_paths[channel] = serial_ports_[channel].path();
         snapshot.pty_errors[channel] = serial_ports_[channel].error();
     }
-    snapshot.present = serial_dev_ != nullptr;
-    if (!serial_dev_) {
+    snapshot.present = devices_.serial != nullptr;
+    if (!devices_.serial) {
         return snapshot;
     }
 
-    const auto led = serial_dev_->rgb_led();
-    snapshot.output_port = serial_dev_->output_port();
+    const auto led = devices_.serial->rgb_led();
+    snapshot.output_port = devices_.serial->output_port();
     snapshot.led_red = led.red;
     snapshot.led_green = led.green;
     snapshot.led_blue = led.blue;
-    snapshot.irq_asserted = serial_dev_->irq_asserted();
+    snapshot.irq_asserted = devices_.serial->irq_asserted();
     return snapshot;
 }
 
 bool SimSession::set_parallel_input_bits(bool port_a, uint8_t mask, uint8_t value) {
-    if (!parallel_dev_) return false;
+    if (!devices_.parallel) return false;
 
-    const uint8_t current = port_a ? parallel_dev_->input_a() : parallel_dev_->input_b();
+    const uint8_t current = port_a ? devices_.parallel->input_a() : devices_.parallel->input_b();
     const uint8_t updated = static_cast<uint8_t>((current & ~mask) | (value & mask));
     if (port_a) {
-        parallel_dev_->set_port_a_input(updated);
+        devices_.parallel->set_port_a_input(updated);
     } else {
-        parallel_dev_->set_port_b_input(updated);
+        devices_.parallel->set_port_b_input(updated);
     }
     return true;
 }
 
 ParallelSnapshot SimSession::parallel_snapshot() const {
     ParallelSnapshot snapshot;
-    snapshot.present = parallel_dev_ != nullptr;
-    if (!hw_cfg_ || !hw_cfg_->parallel.present || !parallel_dev_) {
+    snapshot.present = devices_.parallel != nullptr;
+    if (!hw_cfg_ || !hw_cfg_->parallel.present || !devices_.parallel) {
         return snapshot;
     }
 
     snapshot.start = hw_cfg_->parallel.start;
     snapshot.end = hw_cfg_->parallel.end;
-    snapshot.input_a = parallel_dev_->input_a();
-    snapshot.input_b = parallel_dev_->input_b();
-    snapshot.output_a = parallel_dev_->output_a();
-    snapshot.output_b = parallel_dev_->output_b();
-    snapshot.ddr_a = parallel_dev_->ddr_a();
-    snapshot.ddr_b = parallel_dev_->ddr_b();
-    snapshot.port_a = parallel_dev_->port_a();
-    snapshot.port_b = parallel_dev_->port_b();
-    snapshot.acr = parallel_dev_->acr();
-    snapshot.pcr = parallel_dev_->pcr();
-    snapshot.ifr = parallel_dev_->ifr();
-    snapshot.ier = parallel_dev_->ier();
-    snapshot.irq_asserted = parallel_dev_->irq_asserted();
-    snapshot.timer1_counter = parallel_dev_->timer1_counter();
-    snapshot.timer1_latch = parallel_dev_->timer1_latch();
-    snapshot.timer1_running = parallel_dev_->timer1_running();
-    snapshot.timer1_free_running = parallel_dev_->timer1_free_running();
-    snapshot.pb7_timer_output_enabled = parallel_dev_->timer1_pb7_output_enabled();
-    snapshot.pb7_timer_level = parallel_dev_->timer1_pb7_level();
-    snapshot.pb7_pin_level = parallel_dev_->pb7_pin_level();
-    snapshot.pb7_transition_count = parallel_dev_->pb7_transition_count();
+    snapshot.input_a = devices_.parallel->input_a();
+    snapshot.input_b = devices_.parallel->input_b();
+    snapshot.output_a = devices_.parallel->output_a();
+    snapshot.output_b = devices_.parallel->output_b();
+    snapshot.ddr_a = devices_.parallel->ddr_a();
+    snapshot.ddr_b = devices_.parallel->ddr_b();
+    snapshot.port_a = devices_.parallel->port_a();
+    snapshot.port_b = devices_.parallel->port_b();
+    snapshot.acr = devices_.parallel->acr();
+    snapshot.pcr = devices_.parallel->pcr();
+    snapshot.ifr = devices_.parallel->ifr();
+    snapshot.ier = devices_.parallel->ier();
+    snapshot.irq_asserted = devices_.parallel->irq_asserted();
+    snapshot.timer1_counter = devices_.parallel->timer1_counter();
+    snapshot.timer1_latch = devices_.parallel->timer1_latch();
+    snapshot.timer1_running = devices_.parallel->timer1_running();
+    snapshot.timer1_free_running = devices_.parallel->timer1_free_running();
+    snapshot.pb7_timer_output_enabled = devices_.parallel->timer1_pb7_output_enabled();
+    snapshot.pb7_timer_level = devices_.parallel->timer1_pb7_level();
+    snapshot.pb7_pin_level = devices_.parallel->pb7_pin_level();
+    snapshot.pb7_transition_count = devices_.parallel->pb7_transition_count();
     return snapshot;
 }
 
 VdcSnapshot SimSession::vdc_snapshot() const {
     VdcSnapshot snapshot;
-    snapshot.present = vdc_dev_ != nullptr;
-    if (!hw_cfg_ || !hw_cfg_->video.present || !vdc_dev_) {
+    snapshot.present = devices_.vdc != nullptr;
+    if (!hw_cfg_ || !hw_cfg_->video.present || !devices_.vdc) {
         return snapshot;
     }
 
     snapshot.start = hw_cfg_->video.start;
     snapshot.end = hw_cfg_->video.end;
-    snapshot.selected_register = vdc_dev_->selected_register();
-    snapshot.status = vdc_dev_->status();
-    snapshot.registers = vdc_dev_->registers();
-    snapshot.display_start = vdc_dev_->display_start();
-    snapshot.attribute_start = vdc_dev_->attribute_start();
-    snapshot.update_address = vdc_dev_->update_address();
-    snapshot.cursor_position = vdc_dev_->cursor_position();
-    snapshot.character_start = vdc_dev_->character_start();
-    snapshot.frame_version = vdc_dev_->frame_version();
+    snapshot.selected_register = devices_.vdc->selected_register();
+    snapshot.status = devices_.vdc->status();
+    snapshot.registers = devices_.vdc->registers();
+    snapshot.display_start = devices_.vdc->display_start();
+    snapshot.attribute_start = devices_.vdc->attribute_start();
+    snapshot.update_address = devices_.vdc->update_address();
+    snapshot.cursor_position = devices_.vdc->cursor_position();
+    snapshot.character_start = devices_.vdc->character_start();
+    snapshot.frame_version = devices_.vdc->frame_version();
     if (vdc_bitmap_enabled(snapshot)) {
         const auto geometry = vdc_frame_geometry(snapshot);
         if (geometry.error) return snapshot;
         snapshot.bitmap_data.resize(geometry.bitmap_bytes);
         snapshot.bitmap_attrs.resize(geometry.attribute_bytes);
         for (int y = 0; y < geometry.height; ++y) {
-            vdc_dev_->copy_vram(static_cast<uint16_t>(snapshot.display_start + y * geometry.stride),
+            devices_.vdc->copy_vram(static_cast<uint16_t>(snapshot.display_start + y * geometry.stride),
                 std::span<uint8_t>(snapshot.bitmap_data).subspan(
                     static_cast<std::size_t>(y) * geometry.byte_columns, geometry.byte_columns));
         }
         for (int row = 0; row < geometry.row_groups && !snapshot.bitmap_attrs.empty(); ++row) {
-            vdc_dev_->copy_vram(static_cast<uint16_t>(snapshot.attribute_start + row * geometry.stride),
+            devices_.vdc->copy_vram(static_cast<uint16_t>(snapshot.attribute_start + row * geometry.stride),
                 std::span<uint8_t>(snapshot.bitmap_attrs).subspan(
                     static_cast<std::size_t>(row) * geometry.byte_columns, geometry.byte_columns));
         }
     } else {
-        snapshot.chars = vdc_dev_->display_chars();
-        snapshot.attrs = vdc_dev_->display_attrs();
-        snapshot.character_data = vdc_dev_->character_data();
+        snapshot.chars = devices_.vdc->display_chars();
+        snapshot.attrs = devices_.vdc->display_attrs();
+        snapshot.character_data = devices_.vdc->character_data();
     }
     return snapshot;
 }
@@ -715,14 +717,14 @@ std::vector<std::string> SimSession::memory_map() const {
 
 MapperSnapshot SimSession::mapper_snapshot() const {
     MapperSnapshot snapshot;
-    if (!hw_cfg_ || !hw_cfg_->mapper.present || !mapper_state_) return snapshot;
+    if (!hw_cfg_ || !hw_cfg_->mapper.present || !devices_.mapper_state) return snapshot;
 
     snapshot.present = true;
     snapshot.bank_size = hw_cfg_->ram.bank_size;
     snapshot.available = hw_cfg_->ram.available;
     for (int i = 0; i < 4; ++i) {
         snapshot.bank_registers[i] = hw_cfg_->mapper.bank_reg[i];
-        snapshot.selected_banks[i] = mapper_state_->bank[i];
+        snapshot.selected_banks[i] = devices_.mapper_state->bank[i];
     }
 
     for (std::size_t i = 0; i < hw_cfg_->mapper.windows.size(); ++i) {
@@ -732,7 +734,7 @@ MapperSnapshot SimSession::mapper_snapshot() const {
             window.start,
             window.end,
             static_cast<uint8_t>(i),
-            mapper_state_->bank[i],
+            devices_.mapper_state->bank[i],
         });
     }
     if (!snapshot.windows.empty()) return snapshot;
@@ -747,12 +749,12 @@ MapperSnapshot SimSession::mapper_snapshot() const {
                 static_cast<uint16_t>(start),
                 static_cast<uint16_t>(end),
                 static_cast<uint8_t>(i),
-                mapper_state_->bank[i],
+                devices_.mapper_state->bank[i],
             });
         }
         if (hw_cfg_->mapper.bank_reg[3] != 0 && hw_cfg_->ram.bank_size == 0x4000 &&
             (hw_cfg_->ram.start > 0xC000 || hw_cfg_->ram.end < 0xDFFF)) {
-            snapshot.windows.push_back(MapperWindowSnapshot{0xC000, 0xDFFF, 3, mapper_state_->bank[3]});
+            snapshot.windows.push_back(MapperWindowSnapshot{0xC000, 0xDFFF, 3, devices_.mapper_state->bank[3]});
         }
     }
 
@@ -761,9 +763,9 @@ MapperSnapshot SimSession::mapper_snapshot() const {
 
 CfSnapshot SimSession::cf_snapshot() const {
     CfSnapshot snapshot;
-    if (!hw_cfg_ || !hw_cfg_->cf.present || !cf_dev_) return snapshot;
+    if (!hw_cfg_ || !hw_cfg_->cf.present || !devices_.cf) return snapshot;
 
-    const auto device = cf_dev_->snapshot();
+    const auto device = devices_.cf->snapshot();
     snapshot.present = true;
     snapshot.image_loaded = device.image_loaded;
     snapshot.start = hw_cfg_->cf.start;
@@ -845,7 +847,7 @@ LogicDecodeSnapshot SimSession::logic_decode_snapshot(const BusSignals& signals)
     }
 
     snapshot.available = true;
-    snapshot.mapper_bits = mapper_bits_for_address(*hw_cfg_, mapper_state_.get(), signals.address);
+    snapshot.mapper_bits = mapper_bits_for_address(*hw_cfg_, devices_.mapper_state.get(), signals.address);
     snapshot.decoded = microlind::logic::decode_board_logic(*logic_devices_, microlind::logic::BoardSignals{
         .address = signals.address,
         .mapper_bits = snapshot.mapper_bits,
@@ -869,32 +871,16 @@ void SimSession::add_log(std::string message) {
 }
 
 void SimSession::rebuild(std::string reason) {
-    serial_dev_ = nullptr;
-    cf_dev_ = nullptr;
-    parallel_dev_ = nullptr;
-    vdc_dev_ = nullptr;
-    mapper_state_.reset();
     logic_devices_.reset();
     logic_error_.clear();
     if (hw_cfg_ && hw_cfg_->logic.present) {
-        if (auto devices = cli::load_board_logic_devices(hw_cfg_->logic, logic_error_)) {
+        if (auto devices = app::load_board_logic_devices(hw_cfg_->logic, logic_error_)) {
             logic_devices_ = std::move(devices);
         }
     }
-    std::vector<std::string> diagnostics;
-    sim_ = cli::build_sim(
-        mode_,
-        image_ ? &*image_ : nullptr,
-        hw_cfg_ ? &*hw_cfg_ : nullptr,
-        &serial_dev_,
-        [this](uint8_t value) { on_serial_tx(value); },
-        &mapper_state_,
-        &cf_dev_,
-        &parallel_dev_,
-        &vdc_dev_,
-        &diagnostics);
-    bind_serial_b();
-    if (!serial_dev_) {
+    const auto diagnostics = adopt(app::build_machine(
+        mode_, image_ ? &*image_ : nullptr, hw_cfg_ ? &*hw_cfg_ : nullptr, machine_options()));
+    if (!devices_.serial) {
         for (auto& port : serial_ports_) port.close();
     }
     for (const auto& diagnostic : diagnostics) {
@@ -904,8 +890,8 @@ void SimSession::rebuild(std::string reason) {
 }
 
 void SimSession::bind_serial_b() {
-    if (serial_dev_) {
-        serial_dev_->set_tx_b_callback([this](uint8_t value) { on_serial_tx(value, true); });
+    if (devices_.serial) {
+        devices_.serial->set_tx_b_callback([this](uint8_t value) { on_serial_tx(value, true); });
     }
 }
 

@@ -4,7 +4,7 @@
 #include <iomanip>
 #include <sstream>
 
-namespace microlind::cli {
+namespace microlind::app {
 
 std::optional<uint32_t> parse_number(const std::string& s) {
     try {
@@ -44,4 +44,4 @@ std::string hex4(uint16_t v) {
     return oss.str();
 }
 
-} // namespace microlind::cli
+} // namespace microlind::app

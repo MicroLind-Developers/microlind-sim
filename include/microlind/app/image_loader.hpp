@@ -5,7 +5,7 @@
 #include <optional>
 #include <vector>
 
-namespace microlind::cli {
+namespace microlind::app {
 
 enum class RomFormat { None, Raw, Ihex, Srec };
 
@@ -22,4 +22,4 @@ std::optional<LoadedImage> load_image(
     RomFormat fmt,
     uint16_t base_override = 0x8000);
 
-} // namespace microlind::cli
+} // namespace microlind::app

@@ -1,6 +1,8 @@
 #include "microlind/logic.hpp"
 
 #include <algorithm>
+#include <array>
+#include <initializer_list>
 #include <cctype>
 #include <sstream>
 #include <string>
@@ -448,6 +450,172 @@ BoardDecodeResult decode_board_logic(const BoardLogicDevices& devices, const Boa
     decoded.snd_en = output_value(address_eval, "SND_EN", decoded.errors, "ADDRESS-LOGIC");
     decoded.exp_en = output_value(address_eval, "EXP_EN", decoded.errors, "ADDRESS-LOGIC");
 
+    return decoded;
+}
+
+} // namespace microlind::logic
+
+namespace microlind::logic {
+
+namespace {
+
+constexpr std::size_t kMaxCompiledInputs = 16;
+
+void collect_signals(const ExprNode& node, std::vector<std::string>& names) {
+    if (node.kind == NodeKind::Signal) {
+        if (std::find(names.begin(), names.end(), node.signal) == names.end()) names.push_back(node.signal);
+        return;
+    }
+    for (const auto& child : node.children) collect_signals(child, names);
+}
+
+const std::vector<std::string>& signal_input_names() {
+    static const std::vector<std::string> names{"E", "Q", "RW", "BA", "BS", "MEM_EN", "BREQ"};
+    return names;
+}
+
+std::vector<std::string> address_input_names(int high_bit, std::initializer_list<const char*> extra) {
+    std::vector<std::string> names;
+    for (int bit = 0; bit <= high_bit; ++bit) names.push_back("A" + std::to_string(bit));
+    for (const char* name : extra) names.emplace_back(name);
+    return names;
+}
+
+const std::vector<std::string>& memory_input_names() {
+    static const std::vector<std::string> names =
+        address_input_names(15, {"AM19", "AM20", "AM21", "MEM_RD", "MAP_EN"});
+    return names;
+}
+
+const std::vector<std::string>& address_input_names() {
+    static const std::vector<std::string> names = address_input_names(9, {"IOEN", "WR"});
+    return names;
+}
+
+// Output names read by decode_board_logic(), in the order of the fields set
+// from them below.
+constexpr std::array<std::string_view, 6> kSignalOutputs{"RW1", "MEM_WR", "MEM_RD", "BAVAIL", "RD", "WR"};
+constexpr std::array<std::string_view, 8> kMemoryOutputs{
+    "ROM_EN", "RAML_EN", "RAMH_EN", "RAMX_EN", "IO_EN", "MAP_RD", "BANK_SEL0", "BANK_SEL1"};
+constexpr std::array<std::string_view, 9> kAddressOutputs{
+    "MEM_EN", "IRQ_EN", "PS2_EN", "CF_EN", "PAR_EN", "SER_EN", "VDC_EN", "SND_EN", "EXP_EN"};
+
+template <std::size_t N>
+bool resolve_outputs(const CompiledLogicDevice& device, const std::array<std::string_view, N>& names, std::vector<int>& out) {
+    out.clear();
+    for (const auto name : names) {
+        const int index = device.output_index(name);
+        if (index < 0) return false;
+        out.push_back(index);
+    }
+    return true;
+}
+
+inline bool bit(uint32_t outputs, int index) {
+    return ((outputs >> index) & 1u) != 0;
+}
+
+} // namespace
+
+CompiledLogicDevice CompiledLogicDevice::compile(
+    const LogicDeviceDescription& device,
+    const std::vector<std::string>& input_names) {
+    CompiledLogicDevice compiled;
+    for (const auto& equation : device.equations) compiled.outputs_.push_back(equation.output);
+    if (device.equations.size() > 32) return compiled;
+
+    std::vector<std::string> referenced;
+    for (const auto& equation : device.equations) collect_signals(equation.expression, referenced);
+    if (referenced.size() > kMaxCompiledInputs) return compiled;
+    for (const auto& name : referenced) {
+        const auto it = std::find(input_names.begin(), input_names.end(), name);
+        if (it == input_names.end() || it - input_names.begin() >= 64) return compiled;
+        compiled.input_bits_.push_back(static_cast<uint8_t>(it - input_names.begin()));
+    }
+
+    // Build the table with the interpreter itself so both paths agree.
+    const std::size_t combinations = std::size_t{1} << referenced.size();
+    compiled.table_.resize(combinations);
+    EvalContext context;
+    for (std::size_t index = 0; index < combinations; ++index) {
+        for (std::size_t i = 0; i < referenced.size(); ++i) {
+            context.signals[referenced[i]] = ((index >> i) & 1u) != 0;
+        }
+        const EvalResult result = logic::evaluate(device, context);
+        if (!result.ok()) return compiled;
+        uint32_t outputs = 0;
+        for (std::size_t i = 0; i < device.equations.size(); ++i) {
+            if (result.outputs.at(device.equations[i].output)) outputs |= 1u << i;
+        }
+        compiled.table_[index] = outputs;
+    }
+    compiled.ok_ = true;
+    return compiled;
+}
+
+int CompiledLogicDevice::output_index(std::string_view name) const {
+    for (std::size_t i = outputs_.size(); i-- > 0;) {
+        if (outputs_[i] == name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+CompiledBoardLogic compile_board_logic(const BoardLogicDevices& devices) {
+    CompiledBoardLogic logic;
+    logic.source = devices;
+    logic.signal_logic = CompiledLogicDevice::compile(devices.signal_logic, signal_input_names());
+    logic.memory_logic = CompiledLogicDevice::compile(devices.memory_logic, memory_input_names());
+    logic.address_logic = CompiledLogicDevice::compile(devices.address_logic, address_input_names());
+    logic.ok = logic.signal_logic.ok() && logic.memory_logic.ok() && logic.address_logic.ok()
+        && resolve_outputs(logic.signal_logic, kSignalOutputs, logic.signal_outputs)
+        && resolve_outputs(logic.memory_logic, kMemoryOutputs, logic.memory_outputs)
+        && resolve_outputs(logic.address_logic, kAddressOutputs, logic.address_outputs);
+    return logic;
+}
+
+BoardDecodeResult decode_board_logic(const CompiledBoardLogic& logic, const BoardSignals& signals) {
+    if (!logic.ok) return decode_board_logic(logic.source, signals);
+
+    BoardDecodeResult decoded;
+    const uint64_t signal_inputs = (signals.e ? 0x01u : 0u) | (signals.q ? 0x02u : 0u) | (signals.rw ? 0x04u : 0u)
+        | (signals.ba ? 0x08u : 0u) | (signals.bs ? 0x10u : 0u) | (signals.memory_enable ? 0x20u : 0u)
+        | (signals.breq ? 0x40u : 0u);
+    const uint32_t s = logic.signal_logic.evaluate(signal_inputs);
+    const auto& so = logic.signal_outputs;
+    decoded.rw1 = bit(s, so[0]);
+    decoded.mem_wr = bit(s, so[1]);
+    decoded.mem_rd = bit(s, so[2]);
+    decoded.bavail = bit(s, so[3]);
+    decoded.rd = bit(s, so[4]);
+    decoded.wr = bit(s, so[5]);
+
+    const uint64_t memory_inputs = uint64_t{signals.address} | (uint64_t{signals.mapper_bits & 0x07u} << 16)
+        | (uint64_t{decoded.mem_rd} << 19) | (uint64_t{signals.mapper_enable} << 20);
+    const uint32_t m = logic.memory_logic.evaluate(memory_inputs);
+    const auto& mo = logic.memory_outputs;
+    decoded.rom_en = bit(m, mo[0]);
+    decoded.raml_en = bit(m, mo[1]);
+    decoded.ramh_en = bit(m, mo[2]);
+    decoded.ramx_en = bit(m, mo[3]);
+    decoded.io_en = bit(m, mo[4]);
+    decoded.map_rd = bit(m, mo[5]);
+    decoded.bank_sel0 = bit(m, mo[6]);
+    decoded.bank_sel1 = bit(m, mo[7]);
+    decoded.bank_select = static_cast<uint8_t>((decoded.bank_sel0 ? 0x01 : 0x00) | (decoded.bank_sel1 ? 0x02 : 0x00));
+
+    const uint64_t address_inputs = uint64_t{signals.address & 0x03FFu} | (uint64_t{decoded.io_en} << 10)
+        | (uint64_t{decoded.wr} << 11);
+    const uint32_t a = logic.address_logic.evaluate(address_inputs);
+    const auto& ao = logic.address_outputs;
+    decoded.mapper_register_en = bit(a, ao[0]);
+    decoded.irq_en = bit(a, ao[1]);
+    decoded.ps2_en = bit(a, ao[2]);
+    decoded.cf_en = bit(a, ao[3]);
+    decoded.par_en = bit(a, ao[4]);
+    decoded.ser_en = bit(a, ao[5]);
+    decoded.vdc_en = bit(a, ao[6]);
+    decoded.snd_en = bit(a, ao[7]);
+    decoded.exp_en = bit(a, ao[8]);
     return decoded;
 }
 

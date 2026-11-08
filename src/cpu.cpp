@@ -11,6 +11,7 @@
 #include <utility>
 
 #include "cpu_detail.hpp"
+#include "cpu_timing.hpp"
 
 namespace microlind {
 
@@ -32,7 +33,7 @@ Cpu::Cpu(CpuMode mode) : mode_(mode) {
         return AddressMode::IMMEDIATE;
     };
 
-    auto make_instruction = [&](uint8_t op, Handler h, std::string nm, std::optional<AddressMode> mode = std::nullopt,
+    auto make_instruction = [&](uint8_t op, bool valid, std::string nm, std::optional<AddressMode> mode = std::nullopt,
                                 uint8_t bytes = 0, uint8_t cycles = 0) {
         Instruction inst{};
         inst.op = op;
@@ -40,29 +41,31 @@ Cpu::Cpu(CpuMode mode) : mode_(mode) {
         inst.bytes = bytes;
         inst.cycles = cycles;
         inst.address_mode = mode.value_or(deduce_address_mode(inst.name));
-        inst.handler = h;
+        inst.valid = valid;
         return inst;
     };
 
-    const Instruction invalid = make_instruction(0, &Cpu::op_invalid, "invalid");
+    const Instruction invalid = make_instruction(0, false, "invalid");
     std::fill(std::begin(instructions0_), std::end(instructions0_), invalid);
     std::fill(std::begin(instructions10_), std::end(instructions10_), invalid);
     std::fill(std::begin(instructions11_), std::end(instructions11_), invalid);
 
-    auto set0 = [&](uint8_t op, Handler h, std::string nm, std::optional<AddressMode> mode = std::nullopt,
-                    uint8_t bytes = 0, uint8_t cycles = 0) { instructions0_[op] = make_instruction(op, h, std::move(nm), mode, bytes, cycles); };
-    auto set10 = [&](uint8_t op, Handler h, std::string nm, std::optional<AddressMode> mode = std::nullopt,
-                     uint8_t bytes = 0, uint8_t cycles = 0) { instructions10_[op] = make_instruction(op, h, std::move(nm), mode, bytes, cycles); };
-    auto set11 = [&](uint8_t op, Handler h, std::string nm, std::optional<AddressMode> mode = std::nullopt,
-                     uint8_t bytes = 0, uint8_t cycles = 0) { instructions11_[op] = make_instruction(op, h, std::move(nm), mode, bytes, cycles); };
+    auto set0 = [&](uint8_t op, std::string nm, std::optional<AddressMode> mode = std::nullopt,
+                    uint8_t bytes = 0, uint8_t cycles = 0) { instructions0_[op] = make_instruction(op, true, std::move(nm), mode, bytes, cycles); };
+    auto set10 = [&](uint8_t op, std::string nm, std::optional<AddressMode> mode = std::nullopt,
+                     uint8_t bytes = 0, uint8_t cycles = 0) { instructions10_[op] = make_instruction(op, true, std::move(nm), mode, bytes, cycles); };
+    auto set11 = [&](uint8_t op, std::string nm, std::optional<AddressMode> mode = std::nullopt,
+                     uint8_t bytes = 0, uint8_t cycles = 0) { instructions11_[op] = make_instruction(op, true, std::move(nm), mode, bytes, cycles); };
     auto mark_hd6309_only = [](Instruction (&table)[256], std::initializer_list<uint8_t> opcodes) {
         for (uint8_t op : opcodes) {
             table[op].hd6309_only = true;
         }
     };
-#define SET0(op, fn, ...) set0(op, &Cpu::fn, make_name(#fn), ##__VA_ARGS__)
-#define SET10(op, fn, ...) set10(op, &Cpu::fn, make_name(#fn), ##__VA_ARGS__)
-#define SET11(op, fn, ...) set11(op, &Cpu::fn, make_name(#fn), ##__VA_ARGS__)
+    // Names come from the historical handler identifiers ("op_lda_imm" ->
+    // "lda imm"); the disassembler and traces use them.
+#define SET0(op, fn, ...) set0(op, make_name(#fn), ##__VA_ARGS__)
+#define SET10(op, fn, ...) set10(op, make_name(#fn), ##__VA_ARGS__)
+#define SET11(op, fn, ...) set11(op, make_name(#fn), ##__VA_ARGS__)
 
     // Inherent
     SET0(0x12, op_nop);
@@ -247,6 +250,20 @@ Cpu::Cpu(CpuMode mode) : mode_(mode) {
     SET10(0xA1, op_cmpw_idx);
     SET10(0xB1, op_cmpw_ext);
 
+    SET11(0x86, op_lde_imm);
+    SET11(0x96, op_lde_dir);
+    SET11(0xA6, op_lde_idx);
+    SET11(0xB6, op_lde_ext);
+    SET11(0x97, op_ste_dir);
+    SET11(0xA7, op_ste_idx);
+    SET11(0xB7, op_ste_ext);
+    SET11(0xC6, op_ldf_imm);
+    SET11(0xD6, op_ldf_dir);
+    SET11(0xE6, op_ldf_idx);
+    SET11(0xF6, op_ldf_ext);
+    SET11(0xD7, op_stf_dir);
+    SET11(0xE7, op_stf_idx);
+    SET11(0xF7, op_stf_ext);
     SET11(0x8B, op_adde_imm);
     SET11(0x9B, op_adde_dir);
     SET11(0xAB, op_adde_idx);
@@ -587,8 +604,8 @@ Cpu::Cpu(CpuMode mode) : mode_(mode) {
         0x90, 0x91, 0x96, 0x97, 0x9B, 0x9D, 0x9E, 0x9F,
         0xA0, 0xA1, 0xA6, 0xA7, 0xAB, 0xAD, 0xAE, 0xAF,
         0xB0, 0xB1, 0xB6, 0xB7, 0xBB, 0xBD, 0xBE, 0xBF,
-        0xC0, 0xC1, 0xCB, 0xD0, 0xD1, 0xDB, 0xE0, 0xE1, 0xEB,
-        0xF0, 0xF1, 0xFB,
+        0xC0, 0xC1, 0xC6, 0xCB, 0xD0, 0xD1, 0xD6, 0xD7, 0xDB,
+        0xE0, 0xE1, 0xE6, 0xE7, 0xEB, 0xF0, 0xF1, 0xF6, 0xF7, 0xFB,
     });
 #undef SET0
 #undef SET10
@@ -601,86 +618,45 @@ void Cpu::reset() {
     regs_.v = preserved_v;
     // Default stack high for quick use; user can override by writing regs().s.
     regs_.s = 0xFFFF;
-    regs_.cc = CC_I; // IRQ masked on reset by default.
+    regs_.cc = CC_I | CC_F; // Reset masks both IRQ and FIRQ (6809/6309).
     cycles_executed_ = 0;
-    instruction_cycle_override_ = 0;
     last_pc_ = 0;
     last_opcode_ = 0;
     last_prefix_ = 0;
     micro_op_ = {};
     sync_wait_ = false;
     cwai_wait_ = false;
-    firq_line_asserted_ = false;
-    nmi_line_asserted_ = false;
-    nmi_latched_ = false;
+    // Reset releases the CPU's own FIRQ/NMI drive and forgets pending NMI
+    // edges. The IRQ line belongs to the board and is left as driven.
+    firq_direct_.set(false);
+    nmi_direct_.set(false);
+    consume_nmi();
 }
 
-void Cpu::set_nmi_line(bool asserted) {
-    if (asserted && !nmi_line_asserted_) {
-        nmi_latched_ = true;
-    }
-    nmi_line_asserted_ = asserted;
+bool Cpu::opcode_valid(uint8_t prefix, uint8_t opcode) const {
+    if (prefix == 0x00 && (opcode == 0x10 || opcode == 0x11)) return false;
+    const Instruction& inst = prefix == 0x10 ? instructions10_[opcode]
+        : prefix == 0x11                     ? instructions11_[opcode]
+                                             : instructions0_[opcode];
+    return inst.valid && !(mode_ == CpuMode::MC6809 && inst.hd6309_only);
 }
 
+// One whole instruction on the micro-op engine (the only CPU engine),
+// emitting each bus cycle on the bus. Waiting in SYNC/CWAI with no
+// interrupt counts one cycle and emits nothing.
 CpuTickResult Cpu::tick(Bus& bus) {
-    if (sync_wait_) {
-        if (!interrupt_line_asserted()) {
-            cycles_executed_ += 1;
-            return CpuTickResult{1};
-        }
-        sync_wait_ = false;
-    }
-
-    if (cwai_wait_) {
-        if (nmi_pending()) {
-            return service_nmi(bus);
-        }
-        if (firq_pending()) {
-            return service_firq(bus);
-        }
-        if (irq_pending()) {
-            return service_irq(bus);
-        }
+    BusSignals signals;
+    CpuMicrocycleStatus status;
+    if (!prepare_microcycle(bus, signals, status)) {
         cycles_executed_ += 1;
         return CpuTickResult{1};
     }
-
-    if (nmi_pending()) {
-        return service_nmi(bus);
+    for (;;) {
+        bus.tick_bus_cycle(signals);
+        const CpuMicrocycleStatus done = complete_microcycle(bus.last_signals());
+        if (done.instruction_complete) return done.instruction_result;
+        prepare_microcycle(bus, signals, status);
     }
-    if (firq_pending()) {
-        return service_firq(bus);
-    }
-    if (irq_pending()) {
-        return service_irq(bus);
-    }
-
-    last_pc_ = regs_.pc;
-    const uint8_t opcode = fetch_opcode_byte(bus);
-    last_prefix_ = 0x00;
-    last_opcode_ = opcode;
-    const Instruction* inst = &instructions0_[opcode];
-    if (opcode == 0x10) {
-        const uint8_t next = fetch_opcode_byte(bus);
-        inst = &instructions10_[next];
-        last_prefix_ = 0x10;
-        last_opcode_ = next;
-    } else if (opcode == 0x11) {
-        const uint8_t next = fetch_opcode_byte(bus);
-        inst = &instructions11_[next];
-        last_prefix_ = 0x11;
-        last_opcode_ = next;
-    }
-
-    const Handler handler = (inst && inst->handler && !(mode_ == CpuMode::MC6809 && inst->hd6309_only))
-        ? inst->handler
-        : &Cpu::op_invalid;
-    instruction_cycle_override_ = 0;
-    const uint8_t handler_cycles = (this->*handler)(bus);
-    const uint32_t cycles = instruction_cycle_override_ != 0 ? instruction_cycle_override_ : handler_cycles;
-    instruction_cycle_override_ = 0;
-    cycles_executed_ += cycles;
-    return CpuTickResult{cycles};
 }
 
 const std::string& Cpu::opcode_name(uint8_t prefix, uint8_t opcode) const {
@@ -713,66 +689,6 @@ uint8_t Cpu::opcode_length(Bus& bus, uint16_t pc) const {
     return 1;
 }
 
-uint8_t Cpu::fetch_opcode_byte(Bus& bus) {
-    return fetch_byte(bus, BusCycleKind::OpcodeFetch);
-}
-
-uint8_t Cpu::fetch_byte(Bus& bus) {
-    return fetch_byte(bus, BusCycleKind::OperandRead);
-}
-
-uint8_t Cpu::fetch_byte(Bus& bus, BusCycleKind cycle_kind) {
-    const uint8_t value = bus.read8(regs_.pc, cycle_kind);
-    regs_.pc = static_cast<uint16_t>(regs_.pc + 1);
-    return value;
-}
-
-uint16_t Cpu::fetch_word(Bus& bus) {
-    return fetch_word(bus, BusCycleKind::OperandRead);
-}
-
-uint16_t Cpu::fetch_word(Bus& bus, BusCycleKind cycle_kind) {
-    const uint16_t high = fetch_byte(bus, cycle_kind);
-    const uint16_t low = fetch_byte(bus, cycle_kind);
-    return static_cast<uint16_t>((high << 8) | low);
-}
-
-uint8_t Cpu::read_byte(Bus& bus, uint16_t address) { return bus.read8(address, BusCycleKind::OperandRead); }
-
-void Cpu::write_byte(Bus& bus, uint16_t address, uint8_t value) {
-    bus.write8(address, value, BusCycleKind::OperandWrite);
-}
-
-uint8_t Cpu::read_stack_byte(Bus& bus, uint16_t address) {
-    return bus.read8(address, BusCycleKind::StackRead);
-}
-
-void Cpu::write_stack_byte(Bus& bus, uint16_t address, uint8_t value) {
-    bus.write8(address, value, BusCycleKind::StackWrite);
-}
-
-static inline uint16_t read_word(
-    Bus& bus,
-    uint16_t address,
-    BusCycleKind cycle_kind = BusCycleKind::OperandRead) {
-    return static_cast<uint16_t>(
-        (bus.read8(address, cycle_kind) << 8) |
-        bus.read8(static_cast<uint16_t>(address + 1), cycle_kind));
-}
-
-static inline void write_word(
-    Bus& bus,
-    uint16_t address,
-    uint16_t value,
-    BusCycleKind cycle_kind = BusCycleKind::OperandWrite) {
-    bus.write8(address, static_cast<uint8_t>((value >> 8) & 0xFF), cycle_kind);
-    bus.write8(static_cast<uint16_t>(address + 1), static_cast<uint8_t>(value & 0xFF), cycle_kind);
-}
-
-static constexpr uint16_t VECTOR_SWI = 0xFFFA;
-static constexpr uint16_t VECTOR_SWI2 = 0xFFF4;
-static constexpr uint16_t VECTOR_SWI3 = 0xFFF2;
-
 bool Cpu::irq_pending() const {
     return irq_line_asserted() && (regs_.cc & CC_I) == 0;
 }
@@ -782,287 +698,11 @@ bool Cpu::firq_pending() const {
 }
 
 bool Cpu::nmi_pending() const {
-    return nmi_latched_;
+    return nmi_latched();
 }
 
 bool Cpu::interrupt_line_asserted() const {
-    return irq_line_asserted() || firq_line_asserted() || nmi_latched_;
-}
-
-void Cpu::push_interrupt_frame(Bus& bus, uint8_t interrupt_source) {
-    const auto source = static_cast<InterruptSource>(interrupt_source);
-    const uint8_t count = interrupt_stack_byte_count(regs_, mode_, source);
-    for (uint8_t i = 0; i < count; ++i) {
-        regs_.s = static_cast<uint16_t>(regs_.s - 1);
-        write_stack_byte(bus, regs_.s, interrupt_stack_push_byte(regs_, mode_, source, i));
-    }
-}
-
-CpuTickResult Cpu::service_interrupt(Bus& bus, uint8_t interrupt_source, bool stack_frame) {
-    const auto source = static_cast<InterruptSource>(interrupt_source);
-    last_pc_ = regs_.pc;
-    last_prefix_ = 0x00;
-    last_opcode_ = 0x00;
-
-    if (stack_frame && interrupt_uses_full_frame(regs_, source)) {
-        regs_.cc = static_cast<uint8_t>(regs_.cc | CC_E);
-    } else if (stack_frame) {
-        regs_.cc = static_cast<uint8_t>(regs_.cc & ~CC_E);
-    }
-    if (stack_frame) {
-        push_interrupt_frame(bus, interrupt_source);
-    }
-    apply_interrupt_masks(regs_, source);
-    regs_.pc = read_word(bus, interrupt_vector(source), BusCycleKind::VectorRead);
-    if (source == InterruptSource::Nmi) {
-        nmi_latched_ = false;
-    }
-
-    const uint32_t cycles = stack_frame ? interrupt_total_cycles(regs_, mode_, source) : 2;
-    cycles_executed_ += cycles;
-    sync_wait_ = false;
-    cwai_wait_ = false;
-    return CpuTickResult{cycles};
-}
-
-CpuTickResult Cpu::service_irq(Bus& bus) {
-    return service_interrupt(bus, static_cast<uint8_t>(InterruptSource::Irq), !cwai_wait_);
-}
-
-CpuTickResult Cpu::service_firq(Bus& bus) {
-    return service_interrupt(bus, static_cast<uint8_t>(InterruptSource::Firq), !cwai_wait_);
-}
-
-CpuTickResult Cpu::service_nmi(Bus& bus) {
-    return service_interrupt(bus, static_cast<uint8_t>(InterruptSource::Nmi), !cwai_wait_);
-}
-
-uint16_t Cpu::direct_address(Bus& bus) {
-    const uint8_t offset = fetch_byte(bus);
-    return static_cast<uint16_t>((static_cast<uint16_t>(regs_.dp) << 8) | offset);
-}
-
-uint16_t Cpu::extended_address(Bus& bus) { return fetch_word(bus); }
-
-Cpu::PostbyteResult Cpu::unsupported_indexed_address(Bus& bus) {
-    if (mode_ == CpuMode::HD6309) {
-        regs_.md |= 0x40;
-        regs_.pc = read_word(bus, 0xFFF0, BusCycleKind::VectorRead);
-    }
-    return {0, 1, false};
-}
-
-Cpu::PostbyteResult Cpu::indexed_address(Bus& bus) {
-    const uint8_t post = fetch_byte(bus);
-    const bool native_mode = mode_ == CpuMode::HD6309 && (regs_.md & 0x01) != 0;
-
-    if (mode_ == CpuMode::HD6309) {
-        switch (post) {
-        case 0x8F: // ,W
-            return {reg_w(), 0};
-        case 0xAF: { // n,W
-            const uint16_t offset = fetch_word(bus);
-            return {static_cast<uint16_t>(reg_w() + offset), static_cast<uint8_t>(native_mode ? 2 : 5)};
-        }
-        case 0xCF: { // ,W++
-            const uint16_t addr = reg_w();
-            set_reg_w(static_cast<uint16_t>(reg_w() + 2));
-            return {addr, static_cast<uint8_t>(native_mode ? 1 : 3)};
-        }
-        case 0xEF: // ,--W
-            set_reg_w(static_cast<uint16_t>(reg_w() - 2));
-            return {reg_w(), static_cast<uint8_t>(native_mode ? 1 : 3)};
-        case 0x90: // [,W]
-            return {read_word(bus, reg_w()), 0};
-        case 0xB0: { // [n,W]
-            const uint16_t offset = fetch_word(bus);
-            return {read_word(bus, static_cast<uint16_t>(reg_w() + offset)), 5};
-        }
-        case 0xD0: { // [,W++]
-            const uint16_t addr = read_word(bus, reg_w());
-            set_reg_w(static_cast<uint16_t>(reg_w() + 2));
-            return {addr, 3};
-        }
-        case 0xF0: // [,--W]
-            set_reg_w(static_cast<uint16_t>(reg_w() - 2));
-            return {read_word(bus, reg_w()), 3};
-        default:
-            break;
-        }
-    }
-
-    // 5-bit offset mode when bit7 == 0.
-    if ((post & 0x80) == 0) {
-        const IndexReg base = static_cast<IndexReg>((post >> 5) & 0x03);
-        const int8_t offset = static_cast<int8_t>((post << 3)) >> 3; // sign-extend 5 bits
-        const uint16_t addr = static_cast<uint16_t>(index_value(base) + offset);
-        return {addr, 1};
-    }
-
-    IndexReg base = IndexReg::X;
-    switch ((post >> 5) & 0x03) {
-    case 0: base = IndexReg::X; break;
-    case 1: base = IndexReg::Y; break;
-    case 2: base = IndexReg::U; break;
-    case 3: base = IndexReg::S; break;
-    }
-
-    const bool indirect = (post & 0x10) != 0;
-    uint16_t addr = 0;
-    uint8_t cycles = 0;
-
-    if (indirect && ((post & 0x0F) == 0x00 || (post & 0x0F) == 0x02)) {
-        return unsupported_indexed_address(bus);
-    }
-
-    switch (post & 0x0F) {
-    case 0x00: // ,R+
-        addr = index_value(base);
-        index_ref(base) = static_cast<uint16_t>(index_ref(base) + 1);
-        cycles = native_mode ? 1 : 2;
-        break;
-    case 0x01: // ,R++
-        addr = index_value(base);
-        index_ref(base) = static_cast<uint16_t>(index_ref(base) + 2);
-        cycles = native_mode ? 2 : 3;
-        break;
-    case 0x02: // ,-R
-        index_ref(base) = static_cast<uint16_t>(index_ref(base) - 1);
-        addr = index_value(base);
-        cycles = native_mode ? 1 : 2;
-        break;
-    case 0x03: // ,--R
-        index_ref(base) = static_cast<uint16_t>(index_ref(base) - 2);
-        addr = index_value(base);
-        cycles = native_mode ? 2 : 3;
-        break;
-    case 0x04: // ,R
-        addr = index_value(base);
-        cycles = 0;
-        break;
-    case 0x05: // B,R
-        addr = static_cast<uint16_t>(index_value(base) + static_cast<int8_t>(regs_.b));
-        cycles = 1;
-        break;
-    case 0x06: // A,R
-        addr = static_cast<uint16_t>(index_value(base) + static_cast<int8_t>(regs_.a));
-        cycles = 1;
-        break;
-    case 0x07: // E,R
-        if (mode_ != CpuMode::HD6309) return unsupported_indexed_address(bus);
-        addr = static_cast<uint16_t>(index_value(base) + static_cast<int8_t>(regs_.e));
-        cycles = 1;
-        break;
-    case 0x08: // n,R 8-bit offset
-        addr = static_cast<uint16_t>(index_value(base) + static_cast<int8_t>(fetch_byte(bus)));
-        cycles = 1;
-        break;
-    case 0x09: // n,R 16-bit offset
-        addr = static_cast<uint16_t>(index_value(base) + fetch_word(bus));
-        cycles = native_mode ? 3 : 4;
-        break;
-    case 0x0A: // F,R
-        if (mode_ != CpuMode::HD6309) return unsupported_indexed_address(bus);
-        addr = static_cast<uint16_t>(index_value(base) + static_cast<int8_t>(regs_.f));
-        cycles = 1;
-        break;
-    case 0x0B: // D,R
-        addr = static_cast<uint16_t>(index_value(base) + static_cast<uint16_t>((regs_.a << 8) | regs_.b));
-        cycles = native_mode ? 2 : 4;
-        break;
-    case 0x0C: // ,PC 8-bit
-        {
-            const int8_t offset = static_cast<int8_t>(fetch_byte(bus));
-            addr = static_cast<uint16_t>(regs_.pc + offset);
-        }
-        cycles = 1;
-        base = IndexReg::PC;
-        break;
-    case 0x0D: // ,PC 16-bit
-        {
-            const uint16_t offset = fetch_word(bus);
-            addr = static_cast<uint16_t>(regs_.pc + offset);
-        }
-        cycles = native_mode ? 3 : 5;
-        base = IndexReg::PC;
-        break;
-    case 0x0E: // W,R
-        if (mode_ != CpuMode::HD6309) return unsupported_indexed_address(bus);
-        addr = static_cast<uint16_t>(index_value(base) + reg_w());
-        cycles = native_mode ? 1 : 4;
-        break;
-    case 0x0F: // Extended
-        addr = fetch_word(bus);
-        cycles = 5;
-        base = IndexReg::PC;
-        break;
-    default:
-        return unsupported_indexed_address(bus);
-    }
-
-    if (indirect) {
-        const uint16_t indirect_addr = addr;
-        addr = static_cast<uint16_t>((read_byte(bus, indirect_addr) << 8) | read_byte(bus, static_cast<uint16_t>(indirect_addr + 1)));
-        switch (post & 0x0F) {
-        case 0x01: // [,R++]
-        case 0x03: // [,--R]
-            cycles = 6;
-            break;
-        case 0x04: // [,R]
-            cycles = 3;
-            break;
-        case 0x05: // [B,R]
-        case 0x06: // [A,R]
-        case 0x0E: // [W,R]
-        case 0x0B: // [D,R]
-            cycles = 4;
-            break;
-        case 0x07: // [E,R]
-        case 0x0A: // [F,R]
-            cycles = 1;
-            break;
-        case 0x08: // [n,R] 8-bit
-        case 0x0C: // [n,PC] 8-bit
-            cycles = 4;
-            break;
-        case 0x09: // [n,R] 16-bit
-            cycles = 7;
-            break;
-        case 0x0D: // [n,PC] 16-bit
-            cycles = 8;
-            break;
-        case 0x0F: // [n]
-            cycles = 5;
-            break;
-        default:
-            cycles = static_cast<uint8_t>(cycles + 3);
-            break;
-        }
-    }
-
-    return {addr, cycles};
-}
-
-void Cpu::push_byte(Bus& bus, uint8_t value) {
-    regs_.s = static_cast<uint16_t>(regs_.s - 1);
-    write_stack_byte(bus, regs_.s, value);
-}
-
-void Cpu::push_word(Bus& bus, uint16_t value) {
-    push_byte(bus, lo(value));
-    push_byte(bus, hi(value));
-}
-
-uint8_t Cpu::pull_byte(Bus& bus) {
-    const uint8_t value = read_stack_byte(bus, regs_.s);
-    regs_.s = static_cast<uint16_t>(regs_.s + 1);
-    return value;
-}
-
-uint16_t Cpu::pull_word(Bus& bus) {
-    const uint8_t high = pull_byte(bus);
-    const uint8_t low = pull_byte(bus);
-    return static_cast<uint16_t>((static_cast<uint16_t>(high) << 8) | low);
+    return irq_line_asserted() || firq_line_asserted() || nmi_latched();
 }
 
 void Cpu::set_flags_nz8(uint8_t value) {
@@ -1085,35 +725,14 @@ void Cpu::set_flags_nz16(uint16_t value) {
     }
 }
 
-uint8_t Cpu::branch_if(Bus& bus, bool take) {
-    const int8_t offset = static_cast<int8_t>(fetch_byte(bus));
-    if (take) {
-        regs_.pc = static_cast<uint16_t>(regs_.pc + offset);
-        return 3;
-    }
-    return 2;
+void Cpu::set_flags_nz8_v0(uint8_t value) {
+    set_flags_nz8(value);
+    regs_.cc &= static_cast<uint8_t>(~CC_V);
 }
 
-uint16_t& Cpu::index_ref(IndexReg reg) {
-    switch (reg) {
-    case IndexReg::X: return regs_.x;
-    case IndexReg::Y: return regs_.y;
-    case IndexReg::U: return regs_.u;
-    case IndexReg::S: return regs_.s;
-    case IndexReg::PC: return regs_.pc;
-    }
-    return regs_.x;
-}
-
-uint16_t Cpu::index_value(IndexReg reg) const {
-    switch (reg) {
-    case IndexReg::X: return regs_.x;
-    case IndexReg::Y: return regs_.y;
-    case IndexReg::U: return regs_.u;
-    case IndexReg::S: return regs_.s;
-    case IndexReg::PC: return regs_.pc;
-    }
-    return regs_.x;
+void Cpu::set_flags_nz16_v0(uint16_t value) {
+    set_flags_nz16(value);
+    regs_.cc &= static_cast<uint8_t>(~CC_V);
 }
 
 uint8_t* Cpu::reg8_by_code(uint8_t code) {
@@ -1126,22 +745,6 @@ uint8_t* Cpu::reg8_by_code(uint8_t code) {
     case 0x0E: return &regs_.e; // 6309
     case 0x0F: return &regs_.f; // 6309
     default: return nullptr;
-    }
-}
-
-bool Cpu::get_reg16_by_code(uint8_t code, uint16_t& out) const {
-    switch (code & 0x0F) {
-    case 0x00: out = static_cast<uint16_t>((regs_.a << 8) | regs_.b); return true; // D
-    case 0x01: out = regs_.x; return true;
-    case 0x02: out = regs_.y; return true;
-    case 0x03: out = regs_.u; return true;
-    case 0x04: out = regs_.s; return true;
-    case 0x05: out = regs_.pc; return true;
-    case 0x06: out = reg_w(); return true; // W (E:F)
-    case 0x07: out = regs_.v; return true; // V
-    case 0x0C:
-    case 0x0D: out = 0; return true;       // zero registers
-    default: return false;
     }
 }
 
@@ -1159,14 +762,6 @@ bool Cpu::set_reg16_by_code(uint8_t code, uint16_t value) {
     case 0x0D: return true; // zero registers ignore writes
     default: return false;
     }
-}
-
-bool Cpu::set_reg32_by_code(uint8_t code, uint32_t value) {
-    if ((code & 0x0F) == 0x06) { // Q treated via W code
-        set_reg_q(value);
-        return true;
-    }
-    return false;
 }
 
 uint16_t Cpu::reg_w() const {

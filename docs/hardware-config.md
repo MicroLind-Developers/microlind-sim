@@ -123,6 +123,10 @@ The XR88C92 output port also models the microLind RGB LED wiring: setting
 `STCR_SOPR`/OP4 turns red on, OP5 turns green on, and OP6 turns blue on.
 Writing the same bits to `SPCR_ROPR` turns them off.
 
+Transmit is not paced by the baud rate. `TxRDY` is always set, and each byte
+written to the transmit register is delivered immediately, so firmware cannot
+use transmitter status for timing.
+
 ## CompactFlash
 
 `[CF]` or `[COMPACT_FLASH]` maps the CompactFlash/ATA register window.

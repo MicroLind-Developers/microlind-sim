@@ -34,7 +34,7 @@ TEST(SimSessionTest, LoadsBiosResetsStepsAndRecordsTrace) {
     EXPECT_EQ(session.trace().front().instruction, "jmp ext $ff03");
 
     auto& sim = session.simulator();
-    const auto disasm = microlind::cli::disassemble(sim.bus(), sim.cpu(), sim.cpu().regs().pc);
+    const auto disasm = microlind::app::disassemble(sim.bus(), sim.cpu(), sim.cpu().regs().pc);
     EXPECT_EQ(disasm.text, "orcc #$50");
     EXPECT_EQ(disasm.length, 2);
 }
@@ -459,7 +459,7 @@ TEST(DisassemblerTest, DoesNotRecordBusAccessWhileFormatting) {
 
     sim.bus().clear_access_log();
     sim.bus().clear_phase_log();
-    const auto disasm = microlind::cli::disassemble(sim.bus(), sim.cpu(), 0xFF00);
+    const auto disasm = microlind::app::disassemble(sim.bus(), sim.cpu(), 0xFF00);
     EXPECT_EQ(disasm.text, "jmp ext $ff03");
     EXPECT_TRUE(sim.bus().access_log().empty());
     EXPECT_TRUE(sim.bus().phase_log().empty());
@@ -605,7 +605,7 @@ TEST(SessionFileTest, LoadsPathsLayoutAndPersistedDebuggerState) {
     EXPECT_EQ(loaded->config_path, path.parent_path() / "configs/hw.cfg");
     EXPECT_EQ(loaded->rom_path, path.parent_path() / "roms/test.s19");
     EXPECT_EQ(loaded->cf_path, path.parent_path() / "media/disk.img");
-    EXPECT_EQ(loaded->rom_format, microlind::cli::RomFormat::Srec);
+    EXPECT_EQ(loaded->rom_format, microlind::app::RomFormat::Srec);
     EXPECT_EQ(loaded->raw_base, 0xC000);
     EXPECT_EQ(loaded->cf_sectors, 4096u);
     ASSERT_TRUE(loaded->mode);
@@ -683,7 +683,7 @@ TEST(SessionFileTest, SavesAndReloadsPersistedDebuggerState) {
     session.config_path = dir / "hw.cfg";
     session.rom_path = dir / "bios.ihex";
     session.cf_path = dir / "sim.img";
-    session.rom_format = microlind::cli::RomFormat::Ihex;
+    session.rom_format = microlind::app::RomFormat::Ihex;
     session.raw_base = 0x8000;
     session.cf_sectors = 512;
     session.mode = microlind::CpuMode::HD6309;

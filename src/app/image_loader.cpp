@@ -5,7 +5,7 @@
 #include <string>
 #include <string_view>
 
-namespace microlind::cli {
+namespace microlind::app {
 
 std::vector<uint8_t> load_file(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
@@ -104,4 +104,4 @@ std::optional<LoadedImage> load_image(
     return img;
 }
 
-} // namespace microlind::cli
+} // namespace microlind::app

@@ -193,7 +193,7 @@ std::vector<RuntimeDisassemblyLine> GuiRuntime::disassembly_snapshot(int line_co
     uint16_t pc = sim.cpu().regs().pc;
     const uint16_t current_pc = pc;
     for (int i = 0; i < line_count; ++i) {
-        const auto disasm = cli::disassemble(sim.bus(), sim.cpu(), pc);
+        const auto disasm = app::disassemble(sim.bus(), sim.cpu(), pc);
         const uint8_t length = std::max<uint8_t>(disasm.length, 1);
         lines.push_back(RuntimeDisassemblyLine{
             pc,
@@ -692,7 +692,7 @@ bool GuiRuntime::set_watchpoint_label(uint16_t address, std::string label) {
     return session_.set_watchpoint_label(address, std::move(label));
 }
 
-bool GuiRuntime::load_rom(const std::filesystem::path& path, cli::RomFormat format, uint16_t raw_base) {
+bool GuiRuntime::load_rom(const std::filesystem::path& path, app::RomFormat format, uint16_t raw_base) {
     stop_true_run();
     std::lock_guard lock(mutex_);
     return session_.load_rom(path, format, raw_base);

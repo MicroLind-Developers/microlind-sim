@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <string>
 #include <string_view>
@@ -120,9 +121,59 @@ struct BoardDecodeResult {
     [[nodiscard]] bool ok() const { return errors.empty(); }
 };
 
+// A logic device compiled for fast repeated evaluation. Inputs are passed as
+// a bit word whose bit i is the value of input_names[i] given to compile().
+// Equations are evaluated exactly like evaluate(): each one sees only those
+// inputs, and active-low outputs are inverted.
+class CompiledLogicDevice {
+public:
+    static CompiledLogicDevice compile(
+        const LogicDeviceDescription& device,
+        const std::vector<std::string>& input_names);
+
+    // False when an equation references a signal outside input_names, the
+    // device has more than 32 equations, or it references too many inputs.
+    // Use the interpreted evaluate() in that case; it reports the errors.
+    [[nodiscard]] bool ok() const { return ok_; }
+    // Index of the equation that drives `name` (the last one, matching
+    // evaluate()), or -1 when the device has no such output.
+    [[nodiscard]] int output_index(std::string_view name) const;
+    // Bit i of the result is the value of equation i.
+    [[nodiscard]] uint32_t evaluate(uint64_t inputs) const {
+        uint32_t index = 0;
+        for (std::size_t i = 0; i < input_bits_.size(); ++i) {
+            index |= static_cast<uint32_t>((inputs >> input_bits_[i]) & 1u) << i;
+        }
+        return table_[index];
+    }
+
+private:
+    bool ok_{};
+    std::vector<std::string> outputs_;
+    std::vector<uint8_t> input_bits_;  // referenced inputs, as bit positions
+    std::vector<uint32_t> table_;      // truth table over referenced inputs
+};
+
+// The three board PLDs compiled for decode_board_logic(). Falls back to the
+// interpreted path (with its diagnostics) when any device fails to compile
+// or lacks an output the board decode reads.
+struct CompiledBoardLogic {
+    BoardLogicDevices source;
+    CompiledLogicDevice signal_logic;
+    CompiledLogicDevice memory_logic;
+    CompiledLogicDevice address_logic;
+    std::vector<int> signal_outputs;
+    std::vector<int> memory_outputs;
+    std::vector<int> address_outputs;
+    bool ok{};
+};
+
 ParseResult parse_pld(std::string_view source, LogicDialect dialect = LogicDialect::Auto);
 LogicDeviceDescription parse_simple_logic(std::string_view source);
 EvalResult evaluate(const LogicDeviceDescription& device, const EvalContext& context);
 BoardDecodeResult decode_board_logic(const BoardLogicDevices& devices, const BoardSignals& signals);
+CompiledBoardLogic compile_board_logic(const BoardLogicDevices& devices);
+// Same result as the interpreted overload, without allocating.
+BoardDecodeResult decode_board_logic(const CompiledBoardLogic& logic, const BoardSignals& signals);
 
 } // namespace microlind::logic
