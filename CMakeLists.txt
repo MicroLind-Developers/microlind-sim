@@ -145,12 +145,15 @@ if(MICROLIND_BUILD_GUI)
     )
     target_link_libraries(microlind-imgui PUBLIC SDL2::SDL2)
 
+    # Only the header is used. Its CMakeLists.txt is rejected by CMake 4, so
+    # SOURCE_SUBDIR names a missing directory to keep it from being added.
     FetchContent_Declare(
         portable_file_dialogs
         GIT_REPOSITORY https://github.com/samhocevar/portable-file-dialogs.git
         GIT_TAG ${MICROLIND_PFD_GIT_TAG}
         GIT_SHALLOW TRUE
         UPDATE_DISCONNECTED TRUE
+        SOURCE_SUBDIR do-not-add
     )
     FetchContent_MakeAvailable(portable_file_dialogs)
 
