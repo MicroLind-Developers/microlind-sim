@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "microlind/app/disassembler.hpp"
+#include "microlind/app/image_loader.hpp"
 #include "microlind/app/session_file.hpp"
 #include "microlind/app/sim_session.hpp"
 #include "microlind/bus.hpp"
@@ -35,6 +36,38 @@ TEST(SimSessionTest, LoadsBiosResetsStepsAndRecordsTrace) {
     const auto disasm = microlind::cli::disassemble(sim.bus(), sim.cpu(), sim.cpu().regs().pc);
     EXPECT_EQ(disasm.text, "orcc #$50");
     EXPECT_EQ(disasm.length, 2);
+}
+
+TEST(ImageLoaderTest, OverlaysImagesWithoutTouchingOtherBytes) {
+    const auto write = [](const std::string& name, const std::string& text) {
+        const auto path = test_output_path(name);
+        std::ofstream(path, std::ios::binary) << text;
+        return path;
+    };
+    const auto ihex = write("overlay.ihex", ":04800000112233440E\n:00000001FF\n");
+    const auto srec = write("overlay.s19", "S1058002FFAACF\n");
+    const auto raw = write("overlay.bin", "AB");
+
+    using microlind::cli::RomFormat;
+    auto image = microlind::cli::blank_image();
+    std::string error;
+    const auto first = microlind::cli::overlay_image(image, ihex, RomFormat::Ihex, 0, error);
+    ASSERT_TRUE(first) << error;
+    EXPECT_EQ(first->bytes, 4u);
+    EXPECT_EQ(first->first, 0x8000);
+    EXPECT_EQ(first->last, 0x8003);
+    ASSERT_TRUE(microlind::cli::overlay_image(image, srec, RomFormat::Srec, 0, error)) << error;
+    ASSERT_TRUE(microlind::cli::overlay_image(image, raw, RomFormat::Raw, 0xFFFE, error)) << error;
+
+    EXPECT_EQ(image.data[0x8000], 0x11);
+    EXPECT_EQ(image.data[0x8001], 0x22);
+    EXPECT_EQ(image.data[0x8002], 0xFF);
+    EXPECT_EQ(image.data[0x8003], 0xAA);
+    EXPECT_EQ(image.data[0xFFFF], 'B');
+
+    EXPECT_FALSE(microlind::cli::overlay_image(image, raw, RomFormat::Raw, 0xFFFF, error));
+    EXPECT_THAT(error, ::testing::HasSubstr("does not fit"));
+    EXPECT_EQ(image.data[0xFFFF], 'B');
 }
 
 TEST(SimSessionTest, ReportsExplicitMapperWindowsAndCompactFlashSnapshot) {

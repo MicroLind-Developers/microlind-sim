@@ -145,6 +145,15 @@ bool SimSession::load_hardware_config(const std::filesystem::path& path) {
     return true;
 }
 
+void SimSession::load_machine(
+    cli::HardwareConfig config,
+    std::optional<cli::LoadedImage> image,
+    std::string reason) {
+    hw_cfg_ = std::move(config);
+    image_ = std::move(image);
+    rebuild(std::move(reason));
+}
+
 bool SimSession::attach_cf_image(const std::filesystem::path& path, uint32_t minimum_sectors) {
     if (!hw_cfg_ || !hw_cfg_->cf.present) {
         add_log("No CF device is configured.");

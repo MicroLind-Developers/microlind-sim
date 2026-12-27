@@ -191,6 +191,12 @@ if(MICROLIND_BUILD_GUI)
 endif()
 
 option(MICROLIND_WARNINGS "Enable extra warnings" ON)
+
+option(MICROLIND_BUILD_MCP "Build the MCP server that lets Claude drive the simulator" OFF)
+if(MICROLIND_BUILD_MCP)
+    add_subdirectory(mcp)
+endif()
+
 if(MICROLIND_WARNINGS)
     target_compile_options(microlind-sim PRIVATE -Wall -Wextra -Wpedantic)
     target_compile_options(microlind-sim-app PRIVATE -Wall -Wextra -Wpedantic)

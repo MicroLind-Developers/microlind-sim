@@ -31,7 +31,7 @@ jobs:
             ninja-build
 
       - name: Configure
-        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMICROLIND_BUILD_GUI=ON
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DMICROLIND_BUILD_GUI=ON -DMICROLIND_BUILD_MCP=ON
 
       - name: Build
         run: cmake --build build
