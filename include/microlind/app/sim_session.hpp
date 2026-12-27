@@ -214,6 +214,8 @@ public:
 
     bool load_rom(const std::filesystem::path& path, cli::RomFormat format, uint16_t raw_base);
     bool load_hardware_config(const std::filesystem::path& path);
+    // Replaces hardware config and program image together, with a single rebuild.
+    void load_machine(cli::HardwareConfig config, std::optional<cli::LoadedImage> image, std::string reason);
     bool attach_cf_image(const std::filesystem::path& path, uint32_t minimum_sectors);
     bool remove_cf_image();
     [[nodiscard]] BusDecodeMode logic_bus_mode() const;

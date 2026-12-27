@@ -15,6 +15,7 @@ debugger GUI.
 - `src/cli/` interactive CLI, image loading, hardware config parsing, and
   simulator setup.
 - `src/gui/` ImGui/SDL debugger GUI.
+- `mcp/` MCP server that lets Claude drive the simulator.
 - `docs/` hardware config, PLD logic plan, and reference material.
 
 ## Build
@@ -69,6 +70,17 @@ editable memory, stack inspection, serial RX/TX, breakpoints, watchpoints,
 editable memory-mapper registers, instruction trace, mapped-device display,
 CompactFlash state, live PLD/bus decode, and an event log. The trace window is
 updated for both regular stepping and completed micro-stepped instructions.
+
+## MCP server
+`microlind-sim-mcp` lets Claude load, run and inspect the simulated computer, for
+example while developing MLOS. It is disabled by default and needs libpng:
+
+```
+cmake -S . -B build -DMICROLIND_BUILD_MCP=ON
+cmake --build build --target microlind-sim-mcp
+```
+
+See [mcp/README.md](mcp/README.md) for connecting it and for its tools.
 
 ## Hardware config
 `examples/hw.cfg` maps the current microLind memory and I/O layout: ROM, RAM,
