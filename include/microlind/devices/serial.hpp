@@ -31,9 +31,13 @@ public:
 
     // Push a byte into the RXA FIFO.
     void inject_rx(uint8_t value);
+    // Push a byte into the RXB FIFO.
+    void inject_rx_b(uint8_t value);
 
     // Current status bits for channel A.
     uint8_t status_a() const;
+    // Current status bits for channel B.
+    uint8_t status_b() const;
     [[nodiscard]] uint8_t interrupt_status() const;
     [[nodiscard]] bool irq_asserted() const { return irq_asserted_; }
     [[nodiscard]] uint8_t output_port() const { return output_port_; }
@@ -55,6 +59,7 @@ private:
     bool irq_asserted_{false};
 
     std::queue<uint8_t> rx_fifo_a_;
+    std::queue<uint8_t> rx_fifo_b_;
     TxCallback tx_cb_;
     IrqCallback irq_cb_;
 };

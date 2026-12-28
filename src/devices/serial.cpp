@@ -28,6 +28,7 @@ static constexpr uint16_t SPCR_ROPR = 0x0F;
 
 static constexpr uint8_t ISR_TX_READY_A = 0x01;
 static constexpr uint8_t ISR_RX_READY_A = 0x02;
+static constexpr uint8_t ISR_RX_READY_B = 0x20;
 static constexpr uint8_t OUTPUT_RED = 0x10;
 static constexpr uint8_t OUTPUT_GREEN = 0x20;
 static constexpr uint8_t OUTPUT_BLUE = 0x40;
@@ -40,8 +41,17 @@ XR88C92::XR88C92(TxCallback cb, IrqCallback irq_cb)
 uint8_t XR88C92::status_a() const {
     uint8_t status = 0x00;
     if (!rx_fifo_a_.empty()) status |= 0x01; // RxRDY
-    status |= 0x04; // TxRDY always
+    status |= 0x0C; // TxRDY and TxEMT always
     return status;
+}
+
+uint8_t XR88C92::status_b() const {
+    return static_cast<uint8_t>((rx_fifo_b_.empty() ? 0x00 : 0x01) | 0x0C);
+}
+
+void XR88C92::inject_rx_b(uint8_t value) {
+    rx_fifo_b_.push(value);
+    refresh_irq();
 }
 
 void XR88C92::inject_rx(uint8_t value) {
@@ -53,6 +63,9 @@ uint8_t XR88C92::interrupt_status() const {
     uint8_t status = ISR_TX_READY_A;
     if (!rx_fifo_a_.empty()) {
         status |= ISR_RX_READY_A;
+    }
+    if (!rx_fifo_b_.empty()) {
+        status |= ISR_RX_READY_B;
     }
     return status;
 }
@@ -93,9 +106,15 @@ uint8_t XR88C92::read8(uint16_t offset) {
     case CUR:
     case CLR:
     case MRB: return mode_b_;
-    case SRB: return 0x04; // Tx ready
+    case SRB: return status_b();
     case CRB: return cmd_b_;
-    case RXB_TXB: return 0x00; // channel B unused
+    case RXB_TXB: {
+        if (rx_fifo_b_.empty()) return 0x00;
+        uint8_t v = rx_fifo_b_.front();
+        rx_fifo_b_.pop();
+        refresh_irq();
+        return v;
+    }
     case GPR: return gpr_;
     case IPR_OPCR: return opcr_;
     case STCR_SOPR:
@@ -119,9 +138,9 @@ uint8_t XR88C92::peek8(uint16_t offset) {
     case CUR:
     case CLR:
     case MRB: return mode_b_;
-    case SRB: return 0x04;
+    case SRB: return status_b();
     case CRB: return cmd_b_;
-    case RXB_TXB: return 0x00;
+    case RXB_TXB: return rx_fifo_b_.empty() ? 0x00 : rx_fifo_b_.front();
     case GPR: return gpr_;
     case IPR_OPCR: return opcr_;
     case STCR_SOPR:
