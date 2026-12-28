@@ -115,7 +115,7 @@ constexpr uint16_t VECTOR_SWI3 = 0xFFF2;
 } // namespace
 
 static inline void flags_logic8(Registers& r, uint8_t value) {
-    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (value == 0) r.cc |= CC_Z;
     if (value & 0x80) r.cc |= CC_N;
 }
@@ -130,7 +130,7 @@ static inline void set_reg_d(Registers& r, uint16_t value) {
 }
 
 static inline void flags_logic16(Registers& r, uint16_t value) {
-    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (value == 0) r.cc |= CC_Z;
     if (value & 0x8000) r.cc |= CC_N;
 }
@@ -270,13 +270,13 @@ static inline uint16_t inc16(Registers& r, uint16_t v) {
 }
 
 static inline void set_flags_tst(Registers& r, uint8_t v) {
-    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (v == 0) r.cc |= CC_Z;
     if (v & 0x80) r.cc |= CC_N;
 }
 
 static inline void set_flags_tst16(Registers& r, uint16_t v) {
-    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    r.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (v == 0) r.cc |= CC_Z;
     if (v & 0x8000) r.cc |= CC_N;
 }
@@ -413,14 +413,14 @@ uint8_t Cpu::op_nop(Bus&) { return 2; }
 
 uint8_t Cpu::op_clra(Bus&) {
     regs_.a = 0;
-    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_V | CC_Z));
+    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_V | CC_Z | CC_C));
     regs_.cc |= CC_Z;
     return is_native_hd6309(regs_, mode_) ? 1 : 2;
 }
 
 uint8_t Cpu::op_clrb(Bus&) {
     regs_.b = 0;
-    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_V | CC_Z));
+    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_V | CC_Z | CC_C));
     regs_.cc |= CC_Z;
     return is_native_hd6309(regs_, mode_) ? 1 : 2;
 }
@@ -2335,6 +2335,20 @@ uint8_t Cpu::op_addf_idx(Bus& bus) {
     regs_.f = add8(regs_, regs_.f, read_byte(bus, pb.address));
     return static_cast<uint8_t>(5 + pb.cycles);
 }
+uint8_t Cpu::op_lde_imm(Bus& bus) { regs_.e = fetch_byte(bus); set_flags_tst(regs_, regs_.e); return 3; }
+uint8_t Cpu::op_lde_dir(Bus& bus) { regs_.e = read_byte(bus, direct_address(bus)); set_flags_tst(regs_, regs_.e); return 5; }
+uint8_t Cpu::op_ste_dir(Bus& bus) { const uint16_t a = direct_address(bus); write_byte(bus, a, regs_.e); set_flags_tst(regs_, regs_.e); return 5; }
+uint8_t Cpu::op_lde_idx(Bus& bus) { auto res = indexed_address(bus); regs_.e = read_byte(bus, res.address); set_flags_tst(regs_, regs_.e); return static_cast<uint8_t>(5 + res.cycles); }
+uint8_t Cpu::op_ste_idx(Bus& bus) { const uint16_t a = indexed_address(bus).address; write_byte(bus, a, regs_.e); set_flags_tst(regs_, regs_.e); return 5; }
+uint8_t Cpu::op_lde_ext(Bus& bus) { regs_.e = read_byte(bus, extended_address(bus)); set_flags_tst(regs_, regs_.e); return 6; }
+uint8_t Cpu::op_ste_ext(Bus& bus) { const uint16_t a = extended_address(bus); write_byte(bus, a, regs_.e); set_flags_tst(regs_, regs_.e); return 5; }
+uint8_t Cpu::op_ldf_imm(Bus& bus) { regs_.f = fetch_byte(bus); set_flags_tst(regs_, regs_.f); return 3; }
+uint8_t Cpu::op_ldf_dir(Bus& bus) { regs_.f = read_byte(bus, direct_address(bus)); set_flags_tst(regs_, regs_.f); return 5; }
+uint8_t Cpu::op_stf_dir(Bus& bus) { const uint16_t a = direct_address(bus); write_byte(bus, a, regs_.f); set_flags_tst(regs_, regs_.f); return 5; }
+uint8_t Cpu::op_ldf_idx(Bus& bus) { auto res = indexed_address(bus); regs_.f = read_byte(bus, res.address); set_flags_tst(regs_, regs_.f); return static_cast<uint8_t>(5 + res.cycles); }
+uint8_t Cpu::op_stf_idx(Bus& bus) { const uint16_t a = indexed_address(bus).address; write_byte(bus, a, regs_.f); set_flags_tst(regs_, regs_.f); return 5; }
+uint8_t Cpu::op_ldf_ext(Bus& bus) { regs_.f = read_byte(bus, extended_address(bus)); set_flags_tst(regs_, regs_.f); return 6; }
+uint8_t Cpu::op_stf_ext(Bus& bus) { const uint16_t a = extended_address(bus); write_byte(bus, a, regs_.f); set_flags_tst(regs_, regs_.f); return 5; }
 uint8_t Cpu::op_sube_imm(Bus& bus) { regs_.e = sub8(regs_, regs_.e, fetch_byte(bus)); return 3; }
 uint8_t Cpu::op_sube_dir(Bus& bus) { regs_.e = sub8(regs_, regs_.e, read_byte(bus, direct_address(bus))); return 5; }
 uint8_t Cpu::op_sube_ext(Bus& bus) { regs_.e = sub8(regs_, regs_.e, read_byte(bus, extended_address(bus))); return 6; }
@@ -2438,7 +2452,7 @@ uint8_t Cpu::op_ord_dir(Bus& bus) {
     const uint16_t res = static_cast<uint16_t>(((regs_.a << 8) | regs_.b) | val);
     regs_.a = hi(res);
     regs_.b = lo(res);
-    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (res == 0) regs_.cc |= CC_Z;
     if (res & 0x8000) regs_.cc |= CC_N;
     return 7;
@@ -2448,7 +2462,7 @@ uint8_t Cpu::op_ord_imm(Bus& bus) {
     const uint16_t res = static_cast<uint16_t>(((regs_.a << 8) | regs_.b) | val);
     regs_.a = hi(res);
     regs_.b = lo(res);
-    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (res == 0) regs_.cc |= CC_Z;
     if (res & 0x8000) regs_.cc |= CC_N;
     return 5;
@@ -2458,7 +2472,7 @@ uint8_t Cpu::op_ord_ext(Bus& bus) {
     const uint16_t res = static_cast<uint16_t>(((regs_.a << 8) | regs_.b) | val);
     regs_.a = hi(res);
     regs_.b = lo(res);
-    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (res == 0) regs_.cc |= CC_Z;
     if (res & 0x8000) regs_.cc |= CC_N;
     return 8;
@@ -2470,7 +2484,7 @@ uint8_t Cpu::op_ord_idx(Bus& bus) {
     const uint16_t res = static_cast<uint16_t>(((regs_.a << 8) | regs_.b) | val);
     regs_.a = hi(res);
     regs_.b = lo(res);
-    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (res == 0) regs_.cc |= CC_Z;
     if (res & 0x8000) regs_.cc |= CC_N;
     return static_cast<uint8_t>(7 + pb.cycles);

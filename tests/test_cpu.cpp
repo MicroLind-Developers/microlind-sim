@@ -1,3 +1,4 @@
+#include <array>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1030,14 +1031,14 @@ TEST(CpuExecutionTest, RegisterUnaryInstructionsUseNativeHD6309TimingAndSetFlags
     };
 
     const ClearCase cases[] = {
-        {"CLRA emulation", 0x4F, 0x00, 2, true, 0x80, 0x40, 0x00, true, false, false, true},
-        {"CLRA native", 0x4F, 0x01, 1, true, 0x80, 0x40, 0x00, true, false, false, true},
-        {"CLRB emulation", 0x5F, 0x00, 2, false, 0x40, 0x80, 0x00, true, false, false, true},
-        {"CLRB native", 0x5F, 0x01, 1, false, 0x40, 0x80, 0x00, true, false, false, true},
-        {"TSTA emulation", 0x4D, 0x00, 2, true, 0x80, 0x40, 0x80, false, true, false, false},
-        {"TSTA native", 0x4D, 0x01, 1, true, 0x80, 0x40, 0x80, false, true, false, false},
-        {"TSTB emulation", 0x5D, 0x00, 2, false, 0x00, 0x80, 0x00, true, false, false, false},
-        {"TSTB native", 0x5D, 0x01, 1, false, 0x00, 0x80, 0x00, true, false, false, false},
+        {"CLRA emulation", 0x4F, 0x00, 2, true, 0x80, 0x40, 0x00, true, false, false, false},
+        {"CLRA native", 0x4F, 0x01, 1, true, 0x80, 0x40, 0x00, true, false, false, false},
+        {"CLRB emulation", 0x5F, 0x00, 2, false, 0x40, 0x80, 0x00, true, false, false, false},
+        {"CLRB native", 0x5F, 0x01, 1, false, 0x40, 0x80, 0x00, true, false, false, false},
+        {"TSTA emulation", 0x4D, 0x00, 2, true, 0x80, 0x40, 0x80, false, true, false, true},
+        {"TSTA native", 0x4D, 0x01, 1, true, 0x80, 0x40, 0x80, false, true, false, true},
+        {"TSTB emulation", 0x5D, 0x00, 2, false, 0x00, 0x80, 0x00, true, false, false, true},
+        {"TSTB native", 0x5D, 0x01, 1, false, 0x00, 0x80, 0x00, true, false, false, true},
         {"DECA emulation", 0x4A, 0x00, 2, true, 0x80, 0x40, 0x7F, false, false, true, true},
         {"DECA native", 0x4A, 0x01, 1, true, 0x01, 0x40, 0x00, true, false, false, true},
         {"DECB emulation", 0x5A, 0x00, 2, false, 0x80, 0x40, 0x7F, false, false, true, true},
@@ -1122,20 +1123,20 @@ TEST(CpuExecutionTest, ImmediateAccumulatorAluInstructionsSetFlags) {
         {"SUBA immediate", 0x80, true, 0x10, 0x42, 0x20, 0, 0xF0, false, true, false, true, false},
         {"CMPA immediate", 0x81, true, 0x20, 0x42, 0x20, 0, 0x20, true, false, false, false, false},
         {"SBCA immediate", 0x82, true, 0x00, 0x42, 0x00, microlind::CC_C, 0xFF, false, true, false, true, false},
-        {"ANDA immediate", 0x84, true, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, false, false},
+        {"ANDA immediate", 0x84, true, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, true, false},
         {"BITA immediate", 0x85, true, 0x80, 0x42, 0x80, microlind::CC_C, 0x80, false, true, false, true, false},
-        {"EORA immediate", 0x88, true, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, false, false},
+        {"EORA immediate", 0x88, true, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, true, false},
         {"ADCA immediate", 0x89, true, 0x7F, 0x42, 0x00, microlind::CC_C, 0x80, false, true, true, false, true},
-        {"ORA immediate", 0x8A, true, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, false, false},
+        {"ORA immediate", 0x8A, true, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, true, false},
         {"ADDA immediate", 0x8B, true, 0x0F, 0x42, 0x01, 0, 0x10, false, false, false, false, true},
         {"SUBB immediate", 0xC0, false, 0x10, 0x42, 0x20, 0, 0xF0, false, true, false, true, false},
         {"CMPB immediate", 0xC1, false, 0x20, 0x42, 0x20, 0, 0x20, true, false, false, false, false},
         {"SBCB immediate", 0xC2, false, 0x00, 0x42, 0x00, microlind::CC_C, 0xFF, false, true, false, true, false},
-        {"ANDB immediate", 0xC4, false, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, false, false},
+        {"ANDB immediate", 0xC4, false, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, true, false},
         {"BITB immediate", 0xC5, false, 0x80, 0x42, 0x80, microlind::CC_C, 0x80, false, true, false, true, false},
-        {"EORB immediate", 0xC8, false, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, false, false},
+        {"EORB immediate", 0xC8, false, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, true, false},
         {"ADCB immediate", 0xC9, false, 0x7F, 0x42, 0x00, microlind::CC_C, 0x80, false, true, true, false, true},
-        {"ORB immediate", 0xCA, false, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, false, false},
+        {"ORB immediate", 0xCA, false, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, true, false},
         {"ADDB immediate", 0xCB, false, 0x0F, 0x42, 0x01, 0, 0x10, false, false, false, false, true},
     };
 
@@ -1185,20 +1186,20 @@ TEST(CpuExecutionTest, DirectAccumulatorAluInstructionsUseNativeTimingAndSetFlag
         {"SUBA direct", 0x90, true, 0x10, 0x42, 0x20, 0, 0xF0, false, true, false, true, false},
         {"CMPA direct", 0x91, true, 0x20, 0x42, 0x20, 0, 0x20, true, false, false, false, false},
         {"SBCA direct", 0x92, true, 0x00, 0x42, 0x00, microlind::CC_C, 0xFF, false, true, false, true, false},
-        {"ANDA direct", 0x94, true, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, false, false},
+        {"ANDA direct", 0x94, true, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, true, false},
         {"BITA direct", 0x95, true, 0x80, 0x42, 0x80, microlind::CC_C, 0x80, false, true, false, true, false},
-        {"EORA direct", 0x98, true, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, false, false},
+        {"EORA direct", 0x98, true, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, true, false},
         {"ADCA direct", 0x99, true, 0x7F, 0x42, 0x00, microlind::CC_C, 0x80, false, true, true, false, true},
-        {"ORA direct", 0x9A, true, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, false, false},
+        {"ORA direct", 0x9A, true, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, true, false},
         {"ADDA direct", 0x9B, true, 0x0F, 0x42, 0x01, 0, 0x10, false, false, false, false, true},
         {"SUBB direct", 0xD0, false, 0x10, 0x42, 0x20, 0, 0xF0, false, true, false, true, false},
         {"CMPB direct", 0xD1, false, 0x20, 0x42, 0x20, 0, 0x20, true, false, false, false, false},
         {"SBCB direct", 0xD2, false, 0x00, 0x42, 0x00, microlind::CC_C, 0xFF, false, true, false, true, false},
-        {"ANDB direct", 0xD4, false, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, false, false},
+        {"ANDB direct", 0xD4, false, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, true, false},
         {"BITB direct", 0xD5, false, 0x80, 0x42, 0x80, microlind::CC_C, 0x80, false, true, false, true, false},
-        {"EORB direct", 0xD8, false, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, false, false},
+        {"EORB direct", 0xD8, false, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, true, false},
         {"ADCB direct", 0xD9, false, 0x7F, 0x42, 0x00, microlind::CC_C, 0x80, false, true, true, false, true},
-        {"ORB direct", 0xDA, false, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, false, false},
+        {"ORB direct", 0xDA, false, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, true, false},
         {"ADDB direct", 0xDB, false, 0x0F, 0x42, 0x01, 0, 0x10, false, false, false, false, true},
     };
 
@@ -1251,20 +1252,20 @@ TEST(CpuExecutionTest, ExtendedAccumulatorAluInstructionsUseNativeTimingAndSetFl
         {"SUBA extended", 0xB0, true, 0x10, 0x42, 0x20, 0, 0xF0, false, true, false, true, false},
         {"CMPA extended", 0xB1, true, 0x20, 0x42, 0x20, 0, 0x20, true, false, false, false, false},
         {"SBCA extended", 0xB2, true, 0x00, 0x42, 0x00, microlind::CC_C, 0xFF, false, true, false, true, false},
-        {"ANDA extended", 0xB4, true, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, false, false},
+        {"ANDA extended", 0xB4, true, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, true, false},
         {"BITA extended", 0xB5, true, 0x80, 0x42, 0x80, microlind::CC_C, 0x80, false, true, false, true, false},
-        {"EORA extended", 0xB8, true, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, false, false},
+        {"EORA extended", 0xB8, true, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, true, false},
         {"ADCA extended", 0xB9, true, 0x7F, 0x42, 0x00, microlind::CC_C, 0x80, false, true, true, false, true},
-        {"ORA extended", 0xBA, true, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, false, false},
+        {"ORA extended", 0xBA, true, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, true, false},
         {"ADDA extended", 0xBB, true, 0x0F, 0x42, 0x01, 0, 0x10, false, false, false, false, true},
         {"SUBB extended", 0xF0, false, 0x10, 0x42, 0x20, 0, 0xF0, false, true, false, true, false},
         {"CMPB extended", 0xF1, false, 0x20, 0x42, 0x20, 0, 0x20, true, false, false, false, false},
         {"SBCB extended", 0xF2, false, 0x00, 0x42, 0x00, microlind::CC_C, 0xFF, false, true, false, true, false},
-        {"ANDB extended", 0xF4, false, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, false, false},
+        {"ANDB extended", 0xF4, false, 0xF0, 0x42, 0x0F, microlind::CC_C, 0x00, true, false, false, true, false},
         {"BITB extended", 0xF5, false, 0x80, 0x42, 0x80, microlind::CC_C, 0x80, false, true, false, true, false},
-        {"EORB extended", 0xF8, false, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, false, false},
+        {"EORB extended", 0xF8, false, 0xFF, 0x42, 0x0F, microlind::CC_C, 0xF0, false, true, false, true, false},
         {"ADCB extended", 0xF9, false, 0x7F, 0x42, 0x00, microlind::CC_C, 0x80, false, true, true, false, true},
-        {"ORB extended", 0xFA, false, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, false, false},
+        {"ORB extended", 0xFA, false, 0x10, 0x42, 0x80, microlind::CC_C, 0x90, false, true, false, true, false},
         {"ADDB extended", 0xFB, false, 0x0F, 0x42, 0x01, 0, 0x10, false, false, false, false, true},
     };
 
@@ -2472,6 +2473,64 @@ TEST(CpuExecutionTest, HD6309ExecutesWStackShortcuts) {
     EXPECT_EQ(cpu.regs().u, 0xA000);
     EXPECT_EQ(cpu.regs().e, 0xBE);
     EXPECT_EQ(cpu.regs().f, 0xEF);
+}
+
+TEST(CpuExecutionTest, LogicalAndTestInstructionsLeaveCarryAlone) {
+    struct Case { std::string name; std::array<uint8_t, 4> program; };
+    const Case cases[] = {
+        {"ANDD", {0x10, 0x84, 0x0F, 0x0F}}, {"BITD", {0x10, 0x85, 0x0F, 0x0F}},
+        {"EORD", {0x10, 0x88, 0x0F, 0x0F}}, {"ORD", {0x10, 0x8A, 0x0F, 0x0F}},
+        {"TSTD", {0x10, 0x4D, 0x12, 0x12}}, {"TSTW", {0x10, 0x5D, 0x12, 0x12}},
+        {"LDE", {0x11, 0x86, 0x0F, 0x12}},  {"LDF", {0x11, 0xC6, 0x0F, 0x12}},
+    };
+    for (const auto& test : cases) {
+        for (const uint8_t carry : {uint8_t{0}, uint8_t{microlind::CC_C}}) {
+            SCOPED_TRACE(test.name);
+            microlind::Bus bus;
+            microlind::test::map_flat_ram(bus);
+            for (uint16_t i = 0; i < test.program.size(); ++i) bus.write8(0x0100 + i, test.program[i]);
+            microlind::Cpu cpu(microlind::CpuMode::HD6309);
+            cpu.set_pc(0x0100);
+            cpu.regs().cc = carry;
+            cpu.tick(bus);
+            EXPECT_EQ(cpu.regs().cc & microlind::CC_C, carry);
+        }
+    }
+}
+
+TEST(CpuExecutionTest, LoadsAndStoresEAndF) {
+    microlind::Bus bus;
+    microlind::test::map_flat_ram(bus);
+    const std::array<uint8_t, 16> program{
+        0x11, 0x86, 0x81,       // LDE #$81
+        0x11, 0xB7, 0x02, 0x00, // STE $0200
+        0x11, 0xF6, 0x02, 0x00, // LDF $0200
+        0x11, 0xD7, 0x40,       // STF <$40
+        0x12, 0x12,
+    };
+    for (uint16_t i = 0; i < program.size(); ++i) bus.write8(0x0100 + i, program[i]);
+    microlind::Cpu cpu(microlind::CpuMode::HD6309);
+    cpu.set_pc(0x0100);
+    for (int i = 0; i < 4; ++i) cpu.tick(bus);
+    EXPECT_EQ(cpu.regs().pc, 0x010E);
+    EXPECT_EQ(cpu.regs().e, 0x81);
+    EXPECT_EQ(cpu.regs().f, 0x81);
+    EXPECT_EQ(bus.read8(0x0200), 0x81);
+    EXPECT_EQ(bus.read8(0x0040), 0x81);
+    EXPECT_NE(cpu.regs().cc & microlind::CC_N, 0);
+}
+
+TEST(SerialDeviceTest, ChannelBReceivesAndInterrupts) {
+    microlind::devices::XR88C92 serial;
+    serial.write8(0x05, 0x20); // IMR: channel B receive
+    serial.inject_rx(0x41);
+    EXPECT_FALSE(serial.irq_asserted());
+    serial.inject_rx_b(0x42);
+    EXPECT_TRUE(serial.irq_asserted());
+    EXPECT_EQ(serial.read8(0x09) & 0x01, 0x01);
+    EXPECT_EQ(serial.read8(0x0B), 0x42);
+    EXPECT_FALSE(serial.irq_asserted());
+    EXPECT_EQ(serial.read8(0x09) & 0x01, 0x00);
 }
 
 } // namespace

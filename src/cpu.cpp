@@ -256,6 +256,20 @@ Cpu::Cpu(CpuMode mode) : mode_(mode) {
     SET11(0xEB, op_addf_idx);
     SET11(0xFB, op_addf_ext);
 
+    SET11(0x86, op_lde_imm);
+    SET11(0x96, op_lde_dir);
+    SET11(0x97, op_ste_dir);
+    SET11(0xA6, op_lde_idx);
+    SET11(0xA7, op_ste_idx);
+    SET11(0xB6, op_lde_ext);
+    SET11(0xB7, op_ste_ext);
+    SET11(0xC6, op_ldf_imm);
+    SET11(0xD6, op_ldf_dir);
+    SET11(0xD7, op_stf_dir);
+    SET11(0xE6, op_ldf_idx);
+    SET11(0xE7, op_stf_idx);
+    SET11(0xF6, op_ldf_ext);
+    SET11(0xF7, op_stf_ext);
     SET11(0x80, op_sube_imm);
     SET11(0x90, op_sube_dir);
     SET11(0xA0, op_sube_idx);
