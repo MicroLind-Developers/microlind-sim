@@ -42,8 +42,17 @@ XR88C92::XR88C92(TxCallback cb, IrqCallback irq_cb, uint64_t cpu_hz)
 uint8_t XR88C92::status_a() const {
     uint8_t status = 0x00;
     if (!rx_fifo_a_.empty()) status |= 0x01; // RxRDY
-    status |= 0x04; // TxRDY always
+    status |= 0x0C; // TxRDY and TxEMT always
     return status;
+}
+
+uint8_t XR88C92::status_b() const {
+    return static_cast<uint8_t>((rx_fifo_b_.empty() ? 0x00 : 0x01) | 0x0C);
+}
+
+void XR88C92::inject_rx_b(uint8_t value) {
+    rx_fifo_b_.push(value);
+    refresh_irq();
 }
 
 void XR88C92::inject_rx(uint8_t value) {

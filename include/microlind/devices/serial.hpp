@@ -38,7 +38,6 @@ public:
     void set_tx_a_callback(TxCallback callback) { tx_cb_ = std::move(callback); }
     void set_tx_b_callback(TxCallback callback) { tx_b_cb_ = std::move(callback); }
 
-    // Current status bits for channel A.
     uint8_t status_a() const;
     uint8_t status_b() const;
     [[nodiscard]] uint8_t interrupt_status() const;
