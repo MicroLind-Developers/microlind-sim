@@ -697,7 +697,7 @@ void draw_vdc_display(GuiState& state) {
         if (!path.empty()) {
             if (!path.has_extension()) path += ".png";
             std::string error;
-            if (save_vdc_screenshot_png(path, vdc, now, error)) {
+            if (save_vdc_screenshot_png(path, vdc, error)) {
                 state.runtime.add_log("Saved VDC screenshot: " + path.string());
             } else {
                 state.runtime.add_log("Could not save VDC screenshot: " + error);
@@ -740,7 +740,7 @@ void draw_vdc_display(GuiState& state) {
         ImGui::End();
         return;
     }
-    const auto framebuffer = microlind::app::render_vdc_framebuffer(vdc, now);
+    const auto framebuffer = microlind::app::render_vdc_framebuffer(vdc);
     std::string texture_error;
     if (!update_rgba_texture(state.renderer, state.vdc_display, framebuffer, texture_error)) {
         ImGui::TextDisabled("Could not render the VDC framebuffer: %s", texture_error.c_str());
@@ -750,7 +750,8 @@ void draw_vdc_display(GuiState& state) {
 
     ImGui::BeginChild("vdc_framebuffer", ImVec2(0.0f, 0.0f), true, ImGuiWindowFlags_HorizontalScrollbar);
     const ImVec2 available = ImGui::GetContentRegionAvail();
-    const float vertical_aspect = state.vdc_crt_aspect ? 2.0f : 1.0f;
+    // Interlaced frames already hold both fields, so their lines are not doubled.
+    const float vertical_aspect = state.vdc_crt_aspect && !geometry.interlaced ? 2.0f : 1.0f;
     float scale = static_cast<float>(std::clamp(state.vdc_scale_mode, 1, 4));
     if (state.vdc_scale_mode == 0) {
         const float horizontal_scale = available.x / static_cast<float>(framebuffer.width);

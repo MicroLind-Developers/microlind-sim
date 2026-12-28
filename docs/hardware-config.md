@@ -181,8 +181,8 @@ pin. The desktop GUI connects its simulated PC speaker to this PB7 pin.
 ## Video / VDC
 
 `[VIDEO]` or `[VDC]` maps the MOS 8563/8568-style VDC two-register CPU
-interface. The VDC owns 64 KiB of private video RAM that is accessed through
-the VDC data register, not through the normal CPU memory map.
+interface. The VDC owns 16 or 64 KiB of private video RAM that is accessed
+through the VDC data register, not through the normal CPU memory map.
 
 ```ini
 [VIDEO]
@@ -196,16 +196,22 @@ Keys:
 - `IO_START_ADDRESS`: VDC control/status register address.
 - `IO_END_ADDRESS`: VDC data register address. The first implementation expects
   this to be `IO_START_ADDRESS + 1`.
-- `VRAM_SIZE`: documented private VDC RAM size. The simulator currently models
-  64 KiB.
+- `VRAM_SIZE`: fitted private VDC RAM, `16384` (two 4416 DRAMs) or `65536`
+  (two 4464 DRAMs, the default). Other values are rejected. Firmware still
+  selects the addressing mode with bit 4 of VDC register `$1C`; a mismatch
+  remaps addresses as on the real board (see `docs/VDC_INFO.md`).
 
-The initial model ignores exact VDC timing and reports ready immediately. The
-GUI VDC Display window snapshots the 80x25 text and attribute planes plus the
-8 KiB character-generator bank selected by register `$1C`. It composes those
-bytes into a native-pixel RGBA framebuffer at a 25 Hz snapshot refresh rate.
-The display panel offers fit-to-panel and 1x-4x zoom modes. CRT aspect mode
-doubles the displayed vertical pixel height while leaving framebuffer and PNG
-dimensions unchanged.
+The VDC runs from a 16 MHz dot clock derived from `[CPU] CLOCK_HZ` and resets
+to 50 Hz (PAL) timing: the status register reports vertical blank from the
+programmed raster timing, and ready is clear while a block fill or copy runs
+(see `docs/VDC_INFO.md`). The GUI VDC Display window takes a copy of VRAM as
+the chip addresses it and renders text or bitmap mode from it the way the chip
+fetches it, including smooth scrolling, double width, semigraphics, display
+enable blanking and interlace, into a native-pixel RGBA framebuffer at a 25 Hz
+snapshot refresh rate. The display panel offers fit-to-panel and 1x-4x zoom
+modes. CRT aspect mode doubles the displayed vertical pixel height (except for
+interlaced frames, which already hold both fields) while leaving framebuffer
+and PNG dimensions unchanged.
 
 ## Memory Mapper
 

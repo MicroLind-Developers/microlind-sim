@@ -142,7 +142,7 @@ std::vector<ConfigIssue> validate_config(const app::HardwareConfig& config) {
     }
     if (config.video.present) {
         range("VIDEO", config.video.start, config.video.end, 2);
-        if (config.video.vram_size != 65536) add("VIDEO", "The VDC currently requires 65536 bytes of VRAM.");
+        if (config.video.vram_size != 16384 && config.video.vram_size != 65536) add("VIDEO", "VRAM size must be 16384 (4416 DRAMs) or 65536 (4464 DRAMs).");
     }
     if (config.cf.present) range("CF", config.cf.start, config.cf.end, 8);
     if (config.cf2.present) range("CF2", config.cf2.start, config.cf2.end, 8);

@@ -159,31 +159,25 @@ struct ParallelSnapshot {
 };
 
 struct VdcSnapshot {
-    static constexpr uint8_t Columns = 80;
-    static constexpr uint8_t Rows = 25;
-    static constexpr std::size_t Cells = static_cast<std::size_t>(Columns) * Rows;
-    static constexpr std::size_t CharacterBytes = 8192;
-
     bool present{};
     uint16_t start{};
     uint16_t end{};
     uint8_t selected_register{};
     uint8_t status{};
-    std::array<uint8_t, 0x25> registers{};
+    // Registers as written (unused bits not set).
+    std::array<uint8_t, 0x26> registers{};
     uint16_t display_start{};
     uint16_t attribute_start{};
     uint16_t update_address{};
     uint16_t cursor_position{};
     uint16_t character_start{};
-    uint8_t columns{Columns};
-    uint8_t rows{Rows};
     uint64_t frame_version{};
-    std::array<uint8_t, Cells> chars{};
-    std::array<uint8_t, Cells> attrs{};
-    std::array<uint8_t, CharacterBytes> character_data{};
-    // Packed visible scan lines and row-group colors, with VRAM stride removed.
-    std::vector<uint8_t> bitmap_data;
-    std::vector<uint8_t> bitmap_attrs;
+    // Vertical syncs since reset; selects the cursor and character blink phase.
+    uint64_t field_count{};
+    // VRAM as the chip sees it: 65536 bytes indexed by chip address, after
+    // the 16/64 KiB mapping. The renderer fetches screen, attribute,
+    // character and bitmap bytes from here the way the chip does.
+    std::vector<uint8_t> vram;
 };
 
 struct LogicDecodeSnapshot {

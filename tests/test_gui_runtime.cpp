@@ -116,7 +116,7 @@ TEST(GuiRuntimeTest, VdcSnapshotUpdatesDuringTrueRun) {
     runtime.start_true_run(1000000);
     bool updated = false;
     for (int attempt = 0; attempt < 100 && !updated; ++attempt) {
-        updated = runtime.vdc_snapshot().chars[0] == 'A';
+        updated = runtime.vdc_snapshot().vram[0x0000] == 'A';
         if (!updated) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 
@@ -148,9 +148,9 @@ TEST(GuiRuntimeTest, BitmapFirmwareWorksInDebugRunAndTrueRunAndSwitchesModes) {
         write_register(0x12, 0x20);
         write_register(0x13, 0);
         write_register(0x1F, 0x81);
-        write_register(0x19, 0x80);
-        write_register(0x19, 0);
-        write_register(0x19, 0x80);
+        write_register(0x19, 0x87);
+        write_register(0x19, 0x07);
+        write_register(0x19, 0x87);
         program.insert(program.end(), {0x20, 0xFE}); // BRA *
         for (std::size_t i = 0; i < program.size(); ++i) runtime.write_memory(static_cast<uint16_t>(i), program[i]);
         if (true_run) {
@@ -162,26 +162,26 @@ TEST(GuiRuntimeTest, BitmapFirmwareWorksInDebugRunAndTrueRunAndSwitchesModes) {
         bool updated = false;
         for (int attempt = 0; attempt < 100 && !updated; ++attempt) {
             const auto snapshot = runtime.vdc_snapshot();
-            updated = snapshot.bitmap_data.size() == 16000 && snapshot.bitmap_data[0] == 0x81;
+            updated = microlind::app::vdc_bitmap_enabled(snapshot) && snapshot.vram[0x2000] == 0x81;
             if (!updated) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         }
         EXPECT_TRUE(updated);
         const auto snapshot = runtime.vdc_snapshot();
-        const auto frame = microlind::app::render_vdc_framebuffer(snapshot, 0.0);
+        const auto frame = microlind::app::render_vdc_framebuffer(snapshot);
         EXPECT_EQ(frame.width, 640);
         EXPECT_EQ(frame.height, 200);
         if (true_run) {
             EXPECT_TRUE(runtime.true_run_active());
         }
-        // Memory editing pauses the worker; changing mode then refreshes the payload.
+        // Memory editing pauses the worker; the next snapshot shows the new mode.
         runtime.write_memory(0xF440, 0x19);
-        runtime.write_memory(0xF441, 0);
+        runtime.write_memory(0xF441, 0x07);
         const auto text = runtime.vdc_snapshot();
-        EXPECT_TRUE(text.bitmap_data.empty());
-        EXPECT_EQ(text.chars[0], 0x81);
+        EXPECT_FALSE(microlind::app::vdc_bitmap_enabled(text));
+        EXPECT_EQ(text.vram[0x2000], 0x81);
         runtime.write_memory(0xF440, 0x19);
-        runtime.write_memory(0xF441, 0x80);
-        EXPECT_EQ(runtime.vdc_snapshot().bitmap_data, snapshot.bitmap_data);
+        runtime.write_memory(0xF441, 0x87);
+        EXPECT_EQ(microlind::app::render_vdc_framebuffer(runtime.vdc_snapshot()).rgba, frame.rgba);
         if (true_run) runtime.stop_true_run();
         else runtime.set_mode(RuntimeMode::Paused);
     }

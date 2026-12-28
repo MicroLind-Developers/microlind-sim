@@ -43,7 +43,8 @@ scan_line:
 stripe:
             lda #$1F
             jsr vdc_write
-            leau -1,u
+            leau -1,u          ; LEAU sets no flags,
+            cmpu #0            ; so test the count explicitly
             bne stripe
             comb
             leay -1,y
@@ -86,7 +87,7 @@ color:
             leay -1,y
             bne color
             lda #$19
-            ldb #$C0
+            ldb #$C7           ; bitmap + attributes, unscrolled
             jsr vdc_write
 wait_text:
             lda DEMO_STAGE
@@ -114,6 +115,7 @@ glyph_byte:
             lda #$0D
             jsr vdc_write
             lda #$19
+            ldb #$07           ; text, unscrolled (scroll = cell width - 1)
             jsr vdc_write
 done:
             bra done
@@ -177,7 +179,7 @@ fill_return:
 profile:
             fcb $01,80,$06,25,$08,0,$09,7,$0A,$20
             fcb $0C,$20,$0D,0,$14,$60,$15,0
-            fcb $16,$78,$17,8,$18,0,$19,$80,$1A,$F0,$1B,0,$1C,$80
+            fcb $16,$78,$17,7,$18,0,$19,$87,$1A,$F0,$1B,0,$1C,$90
             fcb $FF
 glyph:
             fcb $18,$24,$42,$7E,$42,$42,$42,0

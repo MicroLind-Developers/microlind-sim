@@ -244,9 +244,12 @@ bool draw_settings(GuiState& state) {
         break;
     case 6:
         changed |= device_range(config.video.start, config.video.end);
-        ImGui::Text("Private VRAM: 64 KiB (65536 bytes)");
-        if (config.video.vram_size != 65536 && ImGui::Button("Use supported VRAM size")) {
-            config.video.vram_size = 65536; changed = true;
+        {
+            int vram_choice = config.video.vram_size == 16384 ? 0 : 1;
+            if (ImGui::Combo("Private VRAM", &vram_choice, "16 KiB (4416)\0" "64 KiB (4464)\0")) {
+                config.video.vram_size = vram_choice == 0 ? 16384u : 65536u;
+                changed = true;
+            }
         }
         ImGui::TextWrapped("Text and bitmap modes are selected by firmware through VDC registers.");
         break;

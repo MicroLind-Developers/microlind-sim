@@ -162,7 +162,7 @@ std::optional<HardwareConfig> load_hardware_config(const std::filesystem::path& 
             } else if (iequals(key, "IO_END_ADDRESS")) {
                 if (auto v = parse_number(value)) cfg.video.end = static_cast<uint16_t>(*v); else { error = "Bad VIDEO IO_END_ADDRESS at line " + std::to_string(lineno); return std::nullopt; }
             } else if (iequals(key, "VRAM_SIZE")) {
-                if (auto v = parse_number(value); v && *v > 0) cfg.video.vram_size = *v; else { error = "Bad VIDEO VRAM_SIZE at line " + std::to_string(lineno); return std::nullopt; }
+                if (auto v = parse_number(value); v && (*v == 16384 || *v == 65536)) cfg.video.vram_size = *v; else { error = "Bad VIDEO VRAM_SIZE at line " + std::to_string(lineno) + " (use 16384 or 65536)"; return std::nullopt; }
             }
         } else if (section == Section::Cf || section == Section::Cf2) {
             auto& cf = section == Section::Cf ? cfg.cf : cfg.cf2;

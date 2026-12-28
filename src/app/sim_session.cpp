@@ -520,26 +520,9 @@ VdcSnapshot SimSession::vdc_snapshot() const {
     snapshot.cursor_position = devices_.vdc->cursor_position();
     snapshot.character_start = devices_.vdc->character_start();
     snapshot.frame_version = devices_.vdc->frame_version();
-    if (vdc_bitmap_enabled(snapshot)) {
-        const auto geometry = vdc_frame_geometry(snapshot);
-        if (geometry.error) return snapshot;
-        snapshot.bitmap_data.resize(geometry.bitmap_bytes);
-        snapshot.bitmap_attrs.resize(geometry.attribute_bytes);
-        for (int y = 0; y < geometry.height; ++y) {
-            devices_.vdc->copy_vram(static_cast<uint16_t>(snapshot.display_start + y * geometry.stride),
-                std::span<uint8_t>(snapshot.bitmap_data).subspan(
-                    static_cast<std::size_t>(y) * geometry.byte_columns, geometry.byte_columns));
-        }
-        for (int row = 0; row < geometry.row_groups && !snapshot.bitmap_attrs.empty(); ++row) {
-            devices_.vdc->copy_vram(static_cast<uint16_t>(snapshot.attribute_start + row * geometry.stride),
-                std::span<uint8_t>(snapshot.bitmap_attrs).subspan(
-                    static_cast<std::size_t>(row) * geometry.byte_columns, geometry.byte_columns));
-        }
-    } else {
-        snapshot.chars = devices_.vdc->display_chars();
-        snapshot.attrs = devices_.vdc->display_attrs();
-        snapshot.character_data = devices_.vdc->character_data();
-    }
+    snapshot.field_count = devices_.vdc->field_count();
+    snapshot.vram.resize(microlind::devices::Vdc8568::AddressSpace);
+    devices_.vdc->copy_vram(0, snapshot.vram);
     return snapshot;
 }
 

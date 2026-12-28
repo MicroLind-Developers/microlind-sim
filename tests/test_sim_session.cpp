@@ -76,12 +76,14 @@ TEST(SimSessionTest, ReportsExplicitMapperWindowsAndCompactFlashSnapshot) {
     EXPECT_EQ(vdc.start, 0xF440);
     EXPECT_EQ(vdc.end, 0xF441);
     EXPECT_EQ(vdc.status & 0x80, 0x80);
-    EXPECT_EQ(vdc.columns, 80);
-    EXPECT_EQ(vdc.rows, 25);
-    EXPECT_EQ(vdc.chars[0], ' ');
+    EXPECT_EQ(vdc.registers[0x01], 80);
+    EXPECT_EQ(vdc.registers[0x06], 25);
+    ASSERT_EQ(vdc.vram.size(), 65536u);
+    EXPECT_EQ(vdc.vram[0], ' ');
+    EXPECT_EQ(vdc.vram[0x0800], 0x0F);
 }
 
-TEST(SimSessionTest, BitmapSnapshotPacksWrappedScanLinesAndIndependentColorRows) {
+TEST(SimSessionTest, BitmapSnapshotCopiesChipVramWithStrideAndWrapping) {
     auto session = loaded_session();
     const auto reg = [&session](uint8_t number, uint8_t value) {
         session.write_memory(0xF440, number);
@@ -99,7 +101,6 @@ TEST(SimSessionTest, BitmapSnapshotPacksWrappedScanLinesAndIndependentColorRows)
     reg(0x06, 2);
     reg(0x09, 1);
     reg(0x16, 0x78);
-    reg(0x17, 2);
     reg(0x1B, 1);
     address(0x0C, 0xFFFF);
     address(0x14, 0x40FF);
@@ -114,49 +115,83 @@ TEST(SimSessionTest, BitmapSnapshotPacksWrappedScanLinesAndIndependentColorRows)
     byte(0x4101, 0xEE);
     byte(0x4102, 0x49);
     byte(0x4103, 0x94);
-    reg(0x19, 0xC0);
-    reg(0x1F, 0x42); // leaves data register selected for the side-effect check
+    reg(0x19, 0xC7);  // bitmap, attributes, unscrolled
+    reg(0x1F, 0x42);  // leaves data register selected for the side-effect check
     const auto before = session.vdc_snapshot();
-    ASSERT_EQ(before.bitmap_data, (std::vector<uint8_t>{0x80, 1, 0x40, 1, 0x20, 1, 0x10, 1}));
-    ASSERT_EQ(before.bitmap_attrs, (std::vector<uint8_t>{0x2F, 0xF2, 0x49, 0x94}));
-    EXPECT_TRUE(std::all_of(before.character_data.begin(), before.character_data.end(), [](auto value) { return value == 0; }));
+    ASSERT_EQ(before.vram.size(), 65536u);
+    EXPECT_EQ(before.vram[0xFFFF], 0x80);
+    EXPECT_EQ(before.vram[0x0002], 0x40);
     EXPECT_EQ(before.selected_register, 0x1F);
     const auto after = session.vdc_snapshot();
     EXPECT_EQ(after.registers, before.registers);
     EXPECT_EQ(after.update_address, before.update_address);
     EXPECT_EQ(after.frame_version, before.frame_version);
 
-    const auto original_frame = microlind::app::render_vdc_framebuffer(before, 0.0);
-    byte(0xFFFF, 0x00);
-    EXPECT_EQ(microlind::app::render_vdc_framebuffer(before, 0.0).rgba, original_frame.rgba);
-    EXPECT_NE(microlind::app::render_vdc_framebuffer(session.vdc_snapshot(), 0.0).rgba, original_frame.rgba);
+    const auto frame = microlind::app::render_vdc_framebuffer(before);
+    ASSERT_EQ(frame.width, 16);
+    ASSERT_EQ(frame.height, 4);
+    const auto pixel = [&frame](int x, int y) {
+        const std::size_t offset = (static_cast<std::size_t>(y) * frame.width + x) * 4;
+        return microlind::app::VdcRgb{frame.rgba[offset], frame.rgba[offset + 1], frame.rgba[offset + 2]};
+    };
+    EXPECT_EQ(pixel(0, 0), microlind::app::vdc_rgb(0x0F));   // $2F: foreground F
+    EXPECT_EQ(pixel(1, 0), microlind::app::vdc_rgb(0x02));   // background 2
+    EXPECT_EQ(pixel(15, 0), microlind::app::vdc_rgb(0x02));  // $F2: foreground 2
+    EXPECT_EQ(pixel(3, 3), microlind::app::vdc_rgb(0x09));   // row 1: $49, lit
+    EXPECT_EQ(pixel(2, 3), microlind::app::vdc_rgb(0x04));   // background 4
+    EXPECT_EQ(pixel(15, 3), microlind::app::vdc_rgb(0x04));  // $94: foreground 4
 
-    reg(0x19, 0x80);
-    EXPECT_TRUE(session.vdc_snapshot().bitmap_attrs.empty());
-    reg(0x19, 0x81); // unsupported scrolling: no payload is allocated
-    EXPECT_TRUE(session.vdc_snapshot().bitmap_data.empty());
-    reg(0x19, 0);
-    const auto text = session.vdc_snapshot();
-    EXPECT_TRUE(text.bitmap_data.empty());
-    EXPECT_EQ(text.chars[0], 0x00);
-    EXPECT_EQ(text.chars[1], 0x01);
+    // The snapshot is a copy: later VRAM writes change only new snapshots.
+    byte(0xFFFF, 0x00);
+    EXPECT_EQ(microlind::app::render_vdc_framebuffer(before).rgba, frame.rgba);
+    EXPECT_NE(microlind::app::render_vdc_framebuffer(session.vdc_snapshot()).rgba, frame.rgba);
 }
 
-TEST(SimSessionTest, BitmapFillAndCopyUpdatePackedSnapshot) {
+TEST(SimSessionTest, TextSnapshotRendersRegisterGeometryRowStrideAndWrapping) {
     auto session = loaded_session();
     const auto reg = [&session](uint8_t number, uint8_t value) {
         session.write_memory(0xF440, number);
         session.write_memory(0xF441, value);
     };
-    reg(0x01, 2);
+    const auto address = [&reg](uint8_t high, uint16_t value) {
+        reg(high, static_cast<uint8_t>(value >> 8));
+        reg(high + 1, static_cast<uint8_t>(value));
+    };
+    const auto byte = [&reg, &address](uint16_t target, uint8_t value) {
+        address(0x12, target);
+        reg(0x1F, value);
+    };
+    reg(0x01, 40);
     reg(0x06, 2);
-    reg(0x09, 0);
-    reg(0x17, 1);
-    reg(0x0C, 0x20);
-    reg(0x0D, 0);
+    reg(0x1B, 40); // 40-column screen laid out on an 80-byte row pitch
+    address(0x0C, 0xFFFF);
+    address(0x14, 0x3000);
+    byte(0xFFFF, 'A');        // row 0, column 0
+    byte(0x0000, 'B');        // row 0, column 1 (wrapped)
+    byte(0x004F, 'C');        // row 1, column 0: $FFFF + 80
+    byte(0x3050, 0x0A);       // row 1, column 0 attribute: colour A
+    byte(static_cast<uint16_t>(0x2000 + 'C' * 16), 0x80);  // glyph 'C', line 0
+
+    const auto text = session.vdc_snapshot();
+    EXPECT_EQ(text.vram[0xFFFF], 'A');
+    EXPECT_EQ(text.vram[0x0000], 'B');
+    EXPECT_EQ(text.character_start, 0x2000);
+    const auto frame = microlind::app::render_vdc_framebuffer(text);
+    ASSERT_EQ(frame.width, 320);
+    ASSERT_EQ(frame.height, 16);
+    const std::size_t offset = (static_cast<std::size_t>(8) * frame.width) * 4;
+    EXPECT_EQ((microlind::app::VdcRgb{frame.rgba[offset], frame.rgba[offset + 1], frame.rgba[offset + 2]}),
+        microlind::app::vdc_rgb(0x0A));
+}
+
+TEST(SimSessionTest, BitmapFillAndCopyUpdateTheVramSnapshot) {
+    auto session = loaded_session();
+    const auto reg = [&session](uint8_t number, uint8_t value) {
+        session.write_memory(0xF440, number);
+        session.write_memory(0xF441, value);
+    };
     reg(0x12, 0x20);
     reg(0x13, 0);
-    reg(0x19, 0x80);
     reg(0x18, 0);
     reg(0x1F, 0xAA);
     reg(0x1E, 1);
@@ -166,7 +201,9 @@ TEST(SimSessionTest, BitmapFillAndCopyUpdatePackedSnapshot) {
     const auto version = session.vdc_snapshot().frame_version;
     reg(0x1E, 2);
     const auto snapshot = session.vdc_snapshot();
-    EXPECT_EQ(snapshot.bitmap_data, (std::vector<uint8_t>{0xAA, 0xAA, 0xAA, 0xAA}));
+    // The $1F write stores one byte, the fill one more, the copy two.
+    EXPECT_EQ(std::vector<uint8_t>(snapshot.vram.begin() + 0x2000, snapshot.vram.begin() + 0x2005),
+        (std::vector<uint8_t>{0xAA, 0xAA, 0xAA, 0xAA, 0x00}));
     EXPECT_EQ(snapshot.update_address, 0x2004);
     EXPECT_EQ(snapshot.frame_version, version + 1);
 }

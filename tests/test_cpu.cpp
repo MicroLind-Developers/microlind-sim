@@ -367,6 +367,13 @@ TEST(ParallelDeviceTest, WritingTimer1HighLatchClearsInterruptFlag) {
     EXPECT_EQ(via.timer1_latch(), 0x1200);
 }
 
+// Reads n VRAM bytes through the device's side-effect-free copy.
+std::vector<uint8_t> vram(const microlind::devices::Vdc8568& vdc, uint16_t address, std::size_t n) {
+    std::vector<uint8_t> bytes(n);
+    vdc.copy_vram(address, bytes);
+    return bytes;
+}
+
 TEST(VdcDeviceTest, SelectsAndReadsWritableRegistersThroughTwoByteWindow) {
     microlind::devices::Vdc8568 vdc;
 
@@ -423,7 +430,7 @@ TEST(VdcDeviceTest, BlockFillWritesWordCountBytesAndAdvancesUpdateAddress) {
     vdc.write8(0x00, 0x1E);
     vdc.write8(0x01, 3);
 
-    const auto chars = vdc.display_chars();
+    const auto chars = vram(vdc, vdc.display_start(), 5);
     EXPECT_EQ(chars[0], 'X');
     EXPECT_EQ(chars[1], 'X');
     EXPECT_EQ(chars[2], 'X');
@@ -449,7 +456,7 @@ TEST(VdcDeviceTest, ZeroLengthBlockFillWrites256BytesAndWrapsVram) {
     vdc.write8(0x00, 0x1E);
     vdc.write8(0x01, 0x00);
 
-    const auto chars = vdc.display_chars();
+    const auto chars = vram(vdc, vdc.display_start(), 258);
     EXPECT_TRUE(std::all_of(chars.begin(), chars.begin() + 257, [](uint8_t value) { return value == '#'; }));
     EXPECT_EQ(chars[257], ' ');
     EXPECT_EQ(vdc.update_address(), 0x00F1);
@@ -464,7 +471,7 @@ TEST(VdcDeviceTest, DataRegisterIgnoresDisplayRowAddressIncrement) {
     vdc.write8(0x01, 'A');
     vdc.write8(0x01, 'B');
 
-    const auto chars = vdc.display_chars();
+    const auto chars = vram(vdc, vdc.display_start(), 5);
     EXPECT_EQ(chars[0], 'A');
     EXPECT_EQ(chars[1], 'B');
     EXPECT_EQ(vdc.update_address(), 0x0002);
@@ -481,7 +488,7 @@ TEST(VdcDeviceTest, DisplaySnapshotReflectsDisplayRam) {
     vdc.write8(0x01, 'H');
     vdc.write8(0x01, 'i');
 
-    const auto chars = vdc.display_chars();
+    const auto chars = vram(vdc, vdc.display_start(), 5);
     EXPECT_EQ(chars[0], 'H');
     EXPECT_EQ(chars[1], 'i');
     EXPECT_EQ(chars[2], ' ');
@@ -502,7 +509,7 @@ TEST(VdcDeviceTest, AttributeSnapshotReflectsAttributeRamAndVisibleRegisterChang
     vdc.write8(0x01, 0xF9);
     vdc.write8(0x01, 0x42);
 
-    const auto attrs = vdc.display_attrs();
+    const auto attrs = vram(vdc, vdc.attribute_start(), 2);
     EXPECT_EQ(attrs[0], 0xF9);
     EXPECT_EQ(attrs[1], 0x42);
 
@@ -529,8 +536,20 @@ TEST(VdcDeviceTest, CharacterSnapshotUsesCharacterBaseRegister) {
     vdc.write8(0x00, 0x1F);
     vdc.write8(0x01, 0x81);
 
-    const auto characters = vdc.character_data();
+    const auto characters = vram(vdc, vdc.character_start(), vdc.character_set_bytes());
+    EXPECT_EQ(characters.size(), 8192u);
     EXPECT_EQ(characters[65 * 16 + 3], 0x81);
+
+    // Cells taller than 16 scan lines use 32-byte glyphs in a 16 KiB set, so
+    // CB13 ($1C bit 5) no longer selects the base.
+    vdc.write8(0x00, 0x1C);
+    vdc.write8(0x01, 0x60);
+    EXPECT_EQ(vdc.character_start(), 0x6000);
+    vdc.write8(0x00, 0x09);
+    vdc.write8(0x01, 0x10);
+    EXPECT_EQ(vdc.glyph_bytes(), 32u);
+    EXPECT_EQ(vdc.character_start(), 0x4000);
+    EXPECT_EQ(vdc.character_set_bytes(), 16384u);
 }
 
 TEST(CpuExecutionTest, HD6309InvalidOpcodeTrapsThroughFFF0Vector) {

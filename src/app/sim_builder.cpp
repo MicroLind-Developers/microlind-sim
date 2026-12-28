@@ -341,7 +341,7 @@ Machine build_machine(CpuMode mode, const LoadedImage* image, const HardwareConf
     }
 
     if (cfg && cfg->video.present) {
-        auto vdc_up = std::make_unique<Vdc8568>();
+        auto vdc_up = std::make_unique<Vdc8568>(cfg->cpu_hz, cfg->video.vram_size);
         vdc_dev_raw = vdc_up.get();
         sim.map_device(cfg->video.start, cfg->video.end, BusDeviceSelect::Video, std::move(vdc_up));
     }

@@ -20,10 +20,14 @@ including 16-bit address wrapping. The GUI obtains copied snapshots at 25 Hz.
 The initial graphical-mode stages (7A-7D) are implemented: owned bitmap/color
 snapshots, bounded register-derived geometry, scan-line composition, per-group
 colors, global reverse, mode-aware GUI/PNG validation, and a firmware exercise.
-Text output retains its existing fixed 80x25 snapshot geometry. Bitmap output
-supports non-interlaced eight-pixel cells with no smooth scrolling, double width,
-or semigraphics. Unsupported profiles return a diagnostic instead of a frame.
-Bitmap cursor effects remain deferred; the text cursor is not overlaid on graphics.
+Text geometry follows the registers: `$01` columns, `$06` rows, a `$01 + $1B`
+row pitch, `$16/$09` cell size, and 16- or 32-byte glyphs. Snapshots copy all
+of VRAM as the chip addresses it, and the renderer fetches from it as the chip
+does: smooth scrolling (8568 horizontal semantics), double width, semigraphics,
+the measured displayed-width rule, display-enable blanking and interlaced
+bitmaps are rendered, following VICE's behaviour (no VICE code is used). VRAM
+is 16 or 64 KiB (`VRAM_SIZE`) with `$1C` bit 4 address remapping. The text
+cursor is not overlaid on graphics.
 
 Validation covers device extraction/invalidation, bitmap pixels and colors,
 snapshot ownership/stride/wrapping, fill/copy, and Debug Run/True Run mode changes.
@@ -308,10 +312,16 @@ GUI-adjacent tests:
 ### Phase 6: VDC Fidelity
 
 - Audit against MOS 8563/8568 reference behavior.
-- Improve ready/hblank/vblank/update-ready timing.
+- Done: ready and vblank status from a 16 MHz dot-clock raster model; block
+  fill busy for one character clock per byte, copy for two. Hblank and light
+  pen remain.
+- Done: 50 Hz (PAL) reset timing, interlaced fields, double-width character
+  clocks, field counting for blink; unused register bits read as 1.
 - Block fill and forward block copy are implemented, including address wrapping.
-- Model display-enable blanking.
-- Extend character-generator addressing for modes using 32 bytes per character.
+- Done: display-enable blanking (the two cases VICE identifies).
+- Done: character-generator addressing for 32-byte glyphs.
+- Not modelled: per-access busy time (VICE: 43 CPU cycles in the display, 4 in
+  the border), raster-time register changes, 8563 R7/R8 scroll behaviour.
 - Add tests from real BIOS routines.
 
 ## Graphical Mode Implementation
@@ -472,12 +482,10 @@ reconfiguration.
 
 ### Later Graphics Fidelity
 
-After the initial milestones, verify and implement smooth-scroll offsets,
-double-width pixels, semigraphic extension, and display gating with distinct
-fixtures. Extend dimensions beyond the initial profile only with bounded
-allocations and reference-backed geometry. Implement interlaced fields and
-raster-time mode changes when a scan-line/timing model exists; a larger image
-alone does not establish interlace support.
+Done: smooth-scroll offsets, double-width pixels, semigraphic extension,
+display gating and interlaced fields, each with its own test fixture.
+Raster-time mode changes (split screens) still need a scan-line renderer: the
+snapshot renders the whole frame from one register state.
 
 ## Risks
 

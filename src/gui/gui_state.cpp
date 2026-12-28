@@ -141,7 +141,6 @@ SDL_Surface* load_png_surface(const std::filesystem::path& path) {
 bool save_vdc_screenshot_png(
     const std::filesystem::path& path,
     const microlind::app::VdcSnapshot& vdc,
-    double elapsed_seconds,
     std::string& error) {
     error.clear();
     if (!vdc.present) {
@@ -153,7 +152,7 @@ bool save_vdc_screenshot_png(
         return false;
     }
 
-    const auto framebuffer = microlind::app::render_vdc_framebuffer(vdc, elapsed_seconds);
+    const auto framebuffer = microlind::app::render_vdc_framebuffer(vdc);
     if (framebuffer.width <= 0 || framebuffer.height <= 0 || framebuffer.rgba.empty()) {
         error = "The VDC framebuffer is empty.";
         return false;

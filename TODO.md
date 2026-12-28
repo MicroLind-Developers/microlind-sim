@@ -83,5 +83,9 @@
   - Done: implement the VDC block fill command.
   - Done: render text and attributes from VDC character-generator RAM.
   - Done: implement the VDC block copy command.
-  - Finish graphical mode (bitmap rendering exists for the basic profile; interlace, scrolling and other cell geometries are unsupported).
-  - Improve ready/vblank/update timing after the first always-ready model.
+  - Done: text geometry from registers ($01 columns, $06 rows, $1B row stride, 16/32-byte glyphs).
+  - Done: raster timing from a 16 MHz dot clock: vertical blank status, busy during block fill/copy, C128 status layout.
+  - Done: 16/64 KiB VRAM (`VRAM_SIZE`) with `$1C` bit 4 address remapping; 50 Hz reset timing; unused register bits read as 1.
+  - Done: smooth scrolling, double width, semigraphics, displayed-width rule, display gating ($22/$23), interlace (fields and bitmap layout), field-counted blink.
+  - Raster-time register changes (split screens) need a scan-line renderer.
+  - Light pen, horizontal blank and per-access busy time are not modelled.

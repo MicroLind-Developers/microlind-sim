@@ -6,6 +6,7 @@
 
 #include "microlind/app/config_editor.hpp"
 #include "microlind/app/sim_builder.hpp"
+#include "microlind/app/sim_session.hpp"
 #include "test_harness.hpp"
 
 namespace {
@@ -53,6 +54,45 @@ TEST(ConfigEditorTest, NewBoardDefaultsValidateAndRoundTripAllDeviceSettings) {
     EXPECT_EQ(std::filesystem::absolute(loaded->cf.image_path).lexically_normal(), resolved.cf.image_path);
     EXPECT_EQ(std::filesystem::absolute(loaded->logic.signal_logic_path).lexically_normal(), resolved.logic.signal_logic_path);
     EXPECT_EQ(loaded->logic.bus_mode, microlind::BusDecodeMode::Validate);
+}
+
+TEST(ConfigEditorTest, VramSizeAcceptsSixteenOrSixtyFourKilobytes) {
+    const std::string base = read_file("tests/data/hw_test.cfg");
+    ASSERT_NE(base.find("VRAM_SIZE=65536"), std::string::npos);
+    const auto write_config = [&base](const std::string& name, const std::string& size) {
+        std::string text = base;
+        text.replace(text.find("VRAM_SIZE=65536"), 15, "VRAM_SIZE=" + size);
+        // The PLD paths are relative to tests/data.
+        const std::string relative = "../../examples/";
+        const std::string absolute = std::filesystem::absolute("examples").string() + "/";
+        for (auto at = text.find(relative); at != std::string::npos; at = text.find(relative, at + absolute.size())) {
+            text.replace(at, relative.size(), absolute);
+        }
+        const auto path = microlind::test::test_output_path(name);
+        std::ofstream(path) << text;
+        return path;
+    };
+    std::string error;
+    const auto small_path = write_config("vram-16k.cfg", "16384");
+    const auto small = microlind::app::load_hardware_config(small_path, error);
+    ASSERT_TRUE(small) << error;
+    EXPECT_EQ(small->video.vram_size, 16384u);
+    EXPECT_FALSE(errors(*small));
+    EXPECT_FALSE(microlind::app::load_hardware_config(write_config("vram-32k.cfg", "32768"), error));
+    EXPECT_NE(error.find("VRAM_SIZE"), std::string::npos);
+
+    // The VDC gets the configured size: 16 KiB wraps at 14 address bits.
+    microlind::app::SimSession session(microlind::CpuMode::HD6309);
+    ASSERT_TRUE(session.load_hardware_config(small_path));
+    const auto reg = [&session](uint8_t number, uint8_t value) {
+        session.write_memory(0xF440, number);
+        session.write_memory(0xF441, value);
+    };
+    reg(0x12, 0x40);
+    reg(0x13, 0x01);
+    reg(0x1F, 0x5A);
+    EXPECT_EQ(session.vdc_snapshot().vram[0x0001], 0x5A);
+    EXPECT_EQ(session.vdc_snapshot().vram[0x4001], 0x5A);
 }
 
 TEST(ConfigEditorTest, SaveAsRebasesFilesAndRetainsCommentsAndUnknownSettings) {

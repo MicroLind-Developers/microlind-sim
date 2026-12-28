@@ -2,7 +2,7 @@
 The VDC chip has 2 registers that can be read or written to. All communication takes place thru those 2 registers. Write to the first register is called Control and a read from it is Status. The second register is Data.
 
 ## Video memory
-The VDC have 64kB memory attached to it that is not available from the regular system bus, but only thru the above mentioned registers. So to set where in the video memory the framebuffer is following routine is done:
+The VDC has its own memory (VRAM), 16 KiB (two 4416 DRAMs) or 64 KiB (two 4464 DRAMs), that is not on the system bus; the CPU reaches it only through the two registers. `VRAM_SIZE` in the `[VIDEO]` section of `hw.cfg` selects the fitted size (see `hardware-config.md`). To set where in the video memory the framebuffer is, the following routine is used:
 ``` asm
 VDC_CONTROLL EQU $F440
 VDC_DATA     EQU $F441
@@ -34,15 +34,67 @@ Reading the VDC status register returns a set of bit flags:
 
 | Bit | Name | Description |
 |---|---|---|
-| 7 | Ready / H Blank | 0 = VDC is busy, 1 = VDC is ready to receive or send data. |
-| 6 | V Blank | 0 = Active display, 1 = During vertical blanking period |
-| 5 | L Pen | Indicates the light pen trigger status |
-| 4 | Update Ready | 1 = RAM update operation is complete |
-| 3 | Display Enabled | 1 = CRT display is active |
+| 7 | Ready | 0 = VDC is busy, 1 = VDC is ready to receive or send data. |
+| 6 | L Pen | 1 = a new light pen position has been latched. |
+| 5 | V Blank | 0 = active display, 1 = vertical blanking period. |
+| 4-3 | — | Unused. |
+| 2-0 | Version | Chip version: 0 = 8563 R7/R8, 1 = 8563 R9, 2 = 8568. |
+
+This follows the Commodore 128 Programmer's Reference Guide, chapter 10, with
+the version field width from `vdc-registers-oxyron.md` and C64-Wiki. The
+simulator reports version 2 (MOS 8568) and never latches a light pen position.
+
+### VRAM size and addressing mode
+
+Bit 4 of `$1C` tells the chip which DRAMs to address: 0 = 16 KiB (4416),
+1 = 64 KiB (4464). It does not detect the fitted size. When the bit matches
+the fitted VRAM, chip addresses are used as is (16 KiB wraps at 14 bits). When
+it does not, the row/column multiplexing moves address bits, the behaviour
+VICE models in `vdc-mem.c`:
+
+- 16 KiB addressing on 64 KiB VRAM: A8-A13 land on A9-A14 and A8 is repeated,
+  so the chip uses a scattered quarter of the memory.
+- 64 KiB addressing on 16 KiB VRAM: A9-A14 land on A8-A13; A8 and A15 are
+  lost, so addresses alias.
+
+The mapping applies to CPU accesses, block operations and the display alike.
+At reset the simulator sets bit 4 to match the configured `VRAM_SIZE`.
+
+## Timing
+
+The simulator runs the VDC from a 16 MHz dot clock (as in the C128), converted
+from the CPU clock in `[CPU] CLOCK_HZ`.
+
+- A character clock is `($16 >> 4) + 1` dots, or `2 * ($16 >> 4)` dots with
+  double-width pixels (`$19` bit 4).
+- A scan line is `$00 + 1` character clocks.
+- A frame is `($04 + 1) * (($09 & $1F) + 1) + ($05 & $1F)` scan lines.
+- Vertical blank (status bit 5) is set on the scan lines after the `$06`
+  displayed character rows.
+- With interlace (`$08 & 3 = 3`) the frame is split into two fields; the first
+  takes the odd line when the total is odd. Each field shows half of the
+  displayed lines, and vertical blank follows the field. Interlace sync
+  (`$08 & 3 = 2`) is timed as non-interlaced: its half-line offset is ignored.
+- Every field end counts one vertical sync. Cursor and character blink count
+  these, so they follow emulated time.
+
+The registers reset to the C128 KERNAL's PAL set-up, because the microLind
+board runs at 50 Hz: `$00 = $7F` (128 character clocks of 8 dots, 15625 Hz)
+and `$04 = $26` with 8-line cells (312 lines, 50.08 Hz). The real chip's
+power-on contents are undefined, so firmware should program them. The BIOS
+does not touch the VDC, so these defaults are what the VDC window shows after
+boot: an unscrolled 80x25 text screen.
+
+Block fill keeps the ready bit clear for one character clock per byte
+(0.5 us per byte with 8-dot characters); block copy for two, since it reads and
+writes every byte (VICE estimates copies at about 1.8 times fills). Single
+`$1F` accesses do not set busy. Horizontal blanking and the light pen are not
+modelled.
 
 
 ## VDC register map
-These are the regissters available in the VDC:
+These are the registers available in the VDC. Bits marked — read back as 1
+(the simulator sets them on reads through the data port).
 | Register | Mnemonic | Bit 7 | Bit 6 | Bit 5 | Bit 4 | Bit 3 | Bit 2 | Bit 1 | Bit 0 | Description |
 |---|---|---|---|---|---|---|---|---|---|---|
 | $00 | H_TOT | HT7 | HT6 | HT5 | HT4 | HT3 | HT2 | HT1 | HT0 | Horizontal Total |
@@ -82,6 +134,10 @@ These are the regissters available in the VDC:
 | $22 | DISP_EN_START | DEB7 | DEB6 | DEB5 | DEB4 | DEB3 | DEB2 | DEB1 | DEB0 | Display Enable Begin |
 | $23 | DISP_EN_END | DEE7 | DEE6 | DEE5 | DEE4 | DEE3 | DEE2 | DEE1 | DEE0 | Display Enable End |
 | $24 | REF_RATE | — | — | — | — | DRR3 | DRR2 | DRR1 | DRR0 | DRAM Refresh Rate |
+| $25 | SYNC_POL | HSYNC | VSYNC | — | — | — | — | — | — | Sync polarity (8568 only) |
+
+`vdc-registers-oxyron.md` has a field-by-field description of every register
+with the C128 defaults.
 
 ## Block fill
 
@@ -101,43 +157,133 @@ copy does not need an initial write to `$1F`.
 Bytes are copied forwards, advancing both addresses by one per byte and wrapping
 at 64 KiB. Both address pairs finish pointing just past their respective blocks,
 so another write to `$1E` continues the copy. Overlapping ranges observe earlier
-writes: copying to a higher overlapping address can repeat source bytes. The
-simulator completes the operation immediately and updates the display version.
+writes: copying to a higher overlapping address can repeat source bytes.
+Afterwards `$1F` holds the last byte copied. The simulator changes VRAM
+immediately and reports busy as described under Timing.
 
 The register sequence is described in the [Commodore 128 Programmer's Reference
 Guide](https://www.pagetable.com/docs/Commodore%20128%20Programmer%27s%20Reference%20Guide.pdf),
 under “Block Copy” on page 313.
 
+## Text geometry
+
+Text mode shows `$01` columns by `$06` rows of character cells. Each row starts
+`$01 + $1B` bytes after the previous one, in both screen memory (`$0C/$0D`) and
+attribute memory (`$14/$15`); all addresses wrap at 64 KiB. A cell is
+`($16 >> 4) + 1` dots wide (see Display rendering for double width) and
+`($09 & $1F) + 1` scan lines high. Glyph lines `0` to `$17 & $1F` are shown;
+lines below that are blank. The cursor (`$0E/$0F`) is a VRAM address and
+appears on the cell fetched from it.
+
+The character set holds 512 glyphs (attribute bit 7 selects the upper 256).
+Glyphs are 16 bytes when `$09 & $1F` is 15 or less, so the set is 8 KiB at
+`($1C & $E0) << 8`. Taller cells use 32-byte glyphs: the set is 16 KiB at
+`($1C & $C0) << 8` (VICE's 8563 model and the C128 Programmer's Reference
+Guide, chapter 10; to be confirmed on the microLind card).
+
+Reset values give the 80x25, 8x8-cell screen at `$0000` with attributes at
+`$0800`.
+
+## Display rendering
+
+The simulator renders from a copy of VRAM as the chip sees it, fetching screen,
+attribute, character and bitmap bytes the way the chip does. The rules below
+follow VICE's VDC emulation and `vdc-registers-oxyron.md`; the simulator does
+not reuse VICE code.
+
+### Character width
+
+`$16` holds the cell width (high nibble) and the displayed width (low nibble).
+How many of a pattern byte's 8 pixels are shown follows a rule measured on
+hardware: with `T = $16 >> 4` and `D = $16 & $0F`,
+
+| Cell | `D < T` (T ≤ 7) or `D < 7` (T ≥ 8) | `D = T` (T ≤ 7) or `D = 7` (T ≥ 8) | otherwise |
+|---|---|---|---|
+| T ≤ 7 (no gap) | D + 1 | 0 | T + 1 |
+| T ≥ 8 (gap of T - 7 dots) | min(D + T - 6, 8) | 0 | D - 7 if D ≤ T, else 8 |
+
+So `$78` shows 8 pixels in an 8-dot cell, and `$95` shows 8 pixels in a 10-dot
+cell with a 2-dot gap. Gap dots show the background unless underline,
+semigraphics or reverse fill them.
+
+### Double width
+
+`$19` bit 4 doubles every pixel. A cell is then `$16 >> 4` double pixels
+(C128 40-column mode uses `$16 = $89`), and the width rule above uses
+`T - 1` when `D < 8`. With equal nibbles the chip behaves as if semigraphics
+were on, with a displayed width of one pixel when `D ≤ 8`.
+
+### Semigraphics
+
+`$19` bit 5: when the last displayed pixel of a pattern byte is set, it is
+extended to the right edge of the pattern, and through the gap when the width
+rule above did not saturate at 8 pixels. A displayed width of 0 counts as 8.
+
+### Smooth scrolling
+
+- Vertical (`$18 & $1F`): the first displayed row starts at that line of its
+  cells, so the picture moves up and the row after the last one shows at the
+  bottom.
+- Horizontal (`$19 & $0F`), 8568 and 8563 R9 behaviour: the cell width minus
+  one is the unscrolled position (7 for 8-dot cells, as the C128 KERNAL sets
+  with `$19 = $47`); smaller values move the picture left, and the chip
+  fetches one extra cell per row to fill the right edge. A value larger than
+  the cell width minus one blanks the line. The 8563 R7/R8 behaved
+  differently (its border moved too) and is not modelled.
+
+### Display enable
+
+`$22`/`$23` are the character positions, from the start of a line, where the
+display enable output rises and falls. The simulator blanks the whole picture
+(black) in the two cases VICE identifies: `$22 > $00` with `$23 ≤ $00`, and
+`$22 = $23 ≤ $00`. Other combinations show the full picture.
+
+### Attributes, cursor and blink
+
+In text mode with attributes on (`$19` bit 6), each attribute byte gives the
+foreground colour; the background is always `$1A & $0F`. Without attributes,
+`$1A` gives both. For each pattern line the chip applies, in order: glyph
+lines beyond `$17`, underline (a full line including the gap on scan line
+`$1D`, regardless of `$17`), blink, semigraphics, reverse attribute, cursor
+and `$18` bit 6 (reverse screen). The cursor and reverse invert the pattern,
+gap included.
+
+- Cursor mode (`$0A` bits 6-5): 0 steady, 1 off, 2 blink every 16 fields, 3
+  every 32 fields.
+- Cursor lines: from `$0A & $1F` up to but not including `$0B & $1F`; equal
+  values give one line; a start greater than the end wraps (an inverted
+  cursor); an end beyond the cell runs to the bottom; a start beyond the cell
+  hides the cursor.
+- Character blink (attribute bit 4): every 16 fields, or every 32 with `$18`
+  bit 5.
+
 ## Bitmap graphics
 
 Set bit 7 of `$19` to render bitmap data from the display base in `$0C/$0D`.
 Each byte contains eight pixels, most significant bit first. `$01` sets byte
-columns; `$06` sets row groups; `($09 & $1F) + 1` sets scan lines per group.
-The bitmap scan-line stride is `$01 + $1B`, including skipped bytes, and all
+columns; `$06` sets rows; `($09 & $1F) + 1` sets scan lines per row. The
+bitmap scan-line stride is `$01 + $1B`, including skipped bytes, and all
 addresses wrap at 64 KiB. For 640x200, program `$01 = 80`, `$06 = 25`,
-`$09 = 7`, `$16 = $78`, `$17 = 8`, and `$1B = 0`.
+`$09 = 7`, `$16 = $78`, `$19 = $87` (unscrolled), and `$1B = 0`.
 
 With bit 6 of `$19` clear, `$1A` selects the global foreground (high nibble)
 and background (low nibble). With bit 6 set, fetch colors from `$14/$15`:
 each byte selects foreground in its low nibble and background in its high
-nibble for one byte column across a row group. Color rows have the same
-`$01 + $1B` stride, advancing once per group instead of once per scan line.
-All eight color-byte bits are RGBI color bits; text underline, blink, reverse,
-and alternate-character flags do not apply. `$18` bit 6 reverses the two colors.
+nibble for one byte column across a row. Color rows have the same `$01 + $1B`
+stride, advancing once per row instead of once per scan line. All eight
+color-byte bits are RGBI color bits; text underline, blink, reverse, cursor and
+alternate-character flags do not apply. The width rule, semigraphics, smooth
+scrolling, double width and `$18` bit 6 (reverse) apply as in text mode.
 
-The current simulator profile requires `$08 & 3` to be 0 or 2, `$18 & $1F = 0`,
-`$19 & $3F = 0`, `$16 = $78`, and `$17 & $1F` equal to the group height.
-It accepts positive dimensions up to 2048x1024 pixels, with at most 8 MiB of
-RGBA framebuffer storage. Unsupported profiles show a diagnostic and cannot
-export a PNG. Interlace, smooth scrolling, double width, semigraphics, display
-gating, and bitmap cursor effects remain unimplemented. The text cursor is
-confined to text mode. Ready status and block operations retain immediate
-completion, and the live display retains its 25 Hz snapshot refresh.
+With interlace (`$08 & 3 = 3`) the bitmap is stored one field after the other:
+the scan lines of the first field (frame lines 0, 2, 4, ...), then those of the
+second (1, 3, 5, ...), each half the displayed height (VICE's model). The VDC
+window shows both fields as one frame and does not double its lines with CRT
+aspect.
 
-Snapshots own packed bitmap bytes and optional colors. Snapshot extraction
-does not change register selection or the VRAM update address. Bitmap mode
-does not copy character-generator RAM. Returning to text restores the existing
-text snapshot/compositor path; firmware must retain or restore its text data.
+Frames up to 2048x1024 pixels are rendered (at most 8 MiB of RGBA data).
+Snapshots copy all of VRAM; taking one does not change register selection or
+the update address. The live display refreshes at 25 Hz.
 
 ### Firmware example
 

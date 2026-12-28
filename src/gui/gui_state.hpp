@@ -49,7 +49,6 @@ SDL_Surface* load_png_surface(const std::filesystem::path& path);
 bool save_vdc_screenshot_png(
     const std::filesystem::path& path,
     const microlind::app::VdcSnapshot& vdc,
-    double elapsed_seconds,
     std::string& error);
 bool update_rgba_texture(
     SDL_Renderer* renderer,
