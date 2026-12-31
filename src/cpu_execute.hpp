@@ -54,21 +54,21 @@ void apply_alu8_immediate(Registers& regs, uint8_t opcode, uint8_t operand) {
         break;
     case 0x84:
         target = static_cast<uint8_t>(target & operand);
-        set_logic8_flags(regs, target, true);
+        set_logic8_flags(regs, target, false);
         break;
     case 0x85:
         set_logic8_flags(regs, static_cast<uint8_t>(target & operand), false);
         break;
     case 0x88:
         target = static_cast<uint8_t>(target ^ operand);
-        set_logic8_flags(regs, target, true);
+        set_logic8_flags(regs, target, false);
         break;
     case 0x89:
         target = add8(regs, target, operand, (regs.cc & CC_C) ? 1 : 0);
         break;
     case 0x8A:
         target = static_cast<uint8_t>(target | operand);
-        set_logic8_flags(regs, target, true);
+        set_logic8_flags(regs, target, false);
         break;
     case 0x8B:
         target = add8(regs, target, operand, 0);
@@ -131,7 +131,7 @@ void apply_hd6309_d_alu(Registers& regs, uint8_t opcode, uint16_t operand) {
     case 0x84: {
         const uint16_t result = static_cast<uint16_t>(d & operand);
         set_reg_d_value(regs, result);
-        set_logic16_flags(regs, result, true);
+        set_logic16_flags(regs, result, false);
         break;
     }
     case 0x85:
@@ -140,7 +140,7 @@ void apply_hd6309_d_alu(Registers& regs, uint8_t opcode, uint16_t operand) {
     case 0x88: {
         const uint16_t result = static_cast<uint16_t>(d ^ operand);
         set_reg_d_value(regs, result);
-        set_logic16_flags(regs, result, true);
+        set_logic16_flags(regs, result, false);
         break;
     }
     case 0x89:
@@ -149,7 +149,7 @@ void apply_hd6309_d_alu(Registers& regs, uint8_t opcode, uint16_t operand) {
     case 0x8A: {
         const uint16_t result = static_cast<uint16_t>(d | operand);
         set_reg_d_value(regs, result);
-        set_logic16_flags(regs, result, true);
+        set_logic16_flags(regs, result, false);
         break;
     }
     default:
@@ -235,7 +235,7 @@ void apply_cmp16(Registers& regs, uint8_t prefix, uint8_t opcode, uint16_t opera
 }
 
 void apply_tst8(Registers& regs, uint8_t value) {
-    regs.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    regs.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (value == 0) {
         regs.cc |= CC_Z;
     }

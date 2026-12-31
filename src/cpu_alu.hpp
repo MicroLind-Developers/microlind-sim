@@ -173,7 +173,7 @@ void set_logic16_flags(Registers& regs, uint16_t value, bool clear_carry) {
 }
 
 void set_tst16_flags(Registers& regs, uint16_t value) {
-    regs.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+    regs.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
     if (value == 0) regs.cc |= CC_Z;
     if (value & 0x8000) regs.cc |= CC_N;
 }

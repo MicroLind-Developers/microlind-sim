@@ -60,15 +60,6 @@ void XR88C92::inject_rx(uint8_t value) {
     refresh_irq();
 }
 
-uint8_t XR88C92::status_b() const {
-    return static_cast<uint8_t>(0x04 | (rx_fifo_b_.empty() ? 0 : 0x01));
-}
-
-void XR88C92::inject_rx_b(uint8_t value) {
-    rx_fifo_b_.push(value);
-    refresh_irq();
-}
-
 uint8_t XR88C92::interrupt_status() const {
     uint8_t status = static_cast<uint8_t>(ISR_TX_READY_A | ISR_TX_READY_B | (timer_pending_ ? 0x08 : 0));
     if (!rx_fifo_a_.empty()) {

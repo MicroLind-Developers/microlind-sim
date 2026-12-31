@@ -4054,13 +4054,13 @@ void Cpu::apply_micro_step(const BusSignals& signals) {
                 break;
             }
             case 0xD:
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V | CC_C));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_Z | CC_V));
                 if (target == 0) regs_.cc |= CC_Z;
                 if (target & 0x80) regs_.cc |= CC_N;
                 break;
             case 0xF:
                 target = 0;
-                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_V | CC_Z));
+                regs_.cc &= static_cast<uint8_t>(~(CC_N | CC_V | CC_C));
                 regs_.cc |= CC_Z;
                 break;
             default:

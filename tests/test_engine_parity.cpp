@@ -268,8 +268,9 @@ struct ReferenceEntry {
 // Recorded from the original per-instruction handler engine (before the
 // micro-op engine became the only one), then regenerated on 2026-11-08 for
 // three owner-confirmed changes only: HD6309 traps stack the entire frame,
-// TFM accepts D, and LEAX/LEAY set only Z / LEAS/LEAU no flags. Regenerate
-// only for an intended behaviour change, after checking which opcodes moved: ENGINE_REFERENCE_OUT=<file> microlind-sim-tests
+// TFM accepts D, and LEAX/LEAY set only Z / LEAS/LEAU no flags. Regenerated
+// again on 2026-12-31 for the carry fixes: AND/OR/EOR/TST leave C alone and
+// CLRA/CLRB clear it. Regenerate only for an intended behaviour change, after checking which opcodes moved: ENGINE_REFERENCE_OUT=<file> microlind-sim-tests
 // --gtest_filter=EngineParityTest.MatchesReferenceDigests
 const ReferenceEntry kReference[] = {
 #include "engine_parity_reference.inc"
